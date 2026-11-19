@@ -1,0 +1,32 @@
+name: WorkBuddy Daily Checkin
+
+on:
+  schedule:
+    # GitHub 用 UTC；北京时间 = UTC+8。设多个错峰时段抗定时丢弃（GitHub 高峰常跳过任务）。
+    # 脚本幂等：已签不重领、猫猫在途不重派，多跑几次无副作用。
+    - cron: "17 1 * * *"   # 北京时间 09:17
+    - cron: "43 4 * * *"   # 北京时间 12:43（备份）
+    - cron: "29 12 * * *"  # 北京时间 20:29（备份）
+  workflow_dispatch:
+
+jobs:
+  checkin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run checkin
+        env:
+          WORKBUDDY_ACCESS_TOKEN: ${{ secrets.WORKBUDDY_ACCESS_TOKEN }}
+          WORKBUDDY_ACCOUNT_NAME: ${{ secrets.WORKBUDDY_ACCOUNT_NAME }}
+          WORKBUDDY_UID: ${{ secrets.WORKBUDDY_UID }}
+          WORKBUDDY_DOMAIN: ${{ secrets.WORKBUDDY_DOMAIN }}
+          WORKBUDDY_ENTERPRISE_ID: ${{ secrets.WORKBUDDY_ENTERPRISE_ID }}
+        run: python checkin.py

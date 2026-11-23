@@ -1432,7 +1432,7 @@ def run_workbuddy(argv: list[str] | None = None) -> int:
     log(f"  → {buddy.get('report', '')}")
 
     log("-" * 56)
-    log(f"结论：签到{'成功' if checkin_ok else '失败'} ｜ 猫猫：{buddy.get('result')}")
+    log(f"结论：{'签到成功' if checkin_ok else '运行失败'} ｜ 猫猫：{buddy.get('result')}")
     log(f"      签到：{checkin['report']}")
     log(f"      猫猫：{buddy.get('report', '')}")
     log("-" * 56)
@@ -1463,8 +1463,8 @@ def run_trae(argv=None) -> int:
                 log(f"  凭证来源：本机 {acc['_source']}")
             else:
                 if is_ci():
-                    log("[跳过] 云端未配置 Trae Secrets，按文档跳过 Trae 签到（不计为失败）")
-                    return 2
+                    log("[x] 云端未配置 Trae Secrets（必选），Trae 签到无法执行：运行失败")
+                    return 1
                 log("[x] 未找到任何可用凭证。请先在 Trae 客户端登录一次，或设置 TRAE_REFRESH_TOKEN。")
                 return 1
 
@@ -1500,18 +1500,17 @@ def main(argv=None) -> int:
     except Exception as e:
         log(f"[!] WorkBuddy 模块异常：{type(e).__name__}: {e}")
 
-    tr_rc = 1
+    tr_ok = False
     try:
-        tr_rc = run_trae(argv)
+        tr_ok = run_trae(argv) == 0
     except Exception as e:
         log(f"[!] Trae 模块异常：{type(e).__name__}: {e}")
-    tr_ok, tr_skipped = tr_rc == 0, tr_rc == 2
 
     log("-" * 56)
-    log(f"总结论：WorkBuddy {'成功' if wb_ok else '失败'} ｜ "
-        f"Trae {'成功' if tr_ok else '跳过' if tr_skipped else '失败'}")
+    log(f"总结论：WorkBuddy {'成功' if wb_ok else '运行失败'} ｜ "
+        f"Trae {'成功' if tr_ok else '运行失败'}")
     log("-" * 56)
-    return 0 if wb_ok and (tr_ok or tr_skipped) else 1
+    return 0 if wb_ok and tr_ok else 1
 
 
 if __name__ == "__main__":

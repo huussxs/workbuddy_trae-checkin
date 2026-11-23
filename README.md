@@ -17,7 +17,7 @@ Python 标准库单文件脚本 + GitHub Actions 定时任务：**一条命令**
 
 - **离线读登录态**：直接解密 `storage.json` 里的凭据和设备号，**无需提前打开 Trae**
 - **自动签到**：状态查询 → 未签才领取 → 同设备号回查确认到账
-- **自动续期**：`accessToken` 过期时用 `refreshToken` 换新，带 ECDSA P-256 设备证明；轮换后的 token 写入缓存
+- **自动续期（本地）**：`accessToken` 过期时用 `refreshToken` 换新，带 ECDSA P-256 设备证明；轮换后的 token 写入缓存
 - **抗 9074**：使用客户端真实设备号；命中限流记冷却，交给下一轮补签
 - **幂等**：当天成功结果写入状态文件，重复运行零请求
 
@@ -73,11 +73,11 @@ WorkBuddy 凭证读取优先级：
 
 Trae 凭证读取优先级：
 
-1. 环境变量 `TRAE_REFRESH_TOKEN` / `TRAE_ACCESS_TOKEN`（单账号）
+1. 环境变量 `TRAE_ACCESS_TOKEN`（单账号；云端只用这个）
 2. `config.json` 中**含 `refresh_token` 字段**的 Trae 配置（旧的 WorkBuddy 配置会被自动忽略）
 3. 本机 `storage.json` 自动解密（日常唯一需要的方式）
 
-环境变量中 `accessToken` 可省略（脚本用 `refreshToken` 续期）；`deviceId` 省略时用本机真实设备号。
+本地可用 `refreshToken` 自动续期；云端只填 `accessToken`，过期后需手动更新 Secret。`deviceId` 省略时用本机真实设备号。
 
 ## 部署到 GitHub Actions
 
@@ -94,13 +94,14 @@ Trae 凭证读取优先级：
 | `WORKBUDDY_ACCOUNT_NAME` | 否 | 昵称，仅用于日志 |
 | `WORKBUDDY_ENTERPRISE_ID` | 否 | 企业账号才需要 |
 
-**Trae Secrets（可选，不填则云端自动跳过 Trae 签到，且不计为失败）**
+**Trae Secrets（必选，未配置则 Trae 签到无法执行，运行失败）**
 
 | Secret 名称 | 必填 | 说明 |
 | --- | --- | --- |
-| `TRAE_REFRESH_TOKEN` | 二选一 | 推荐；用于自动续期 |
-| `TRAE_ACCESS_TOKEN` | 二选一 | 与 refreshToken 至少一个；过期需手动更新 |
+| `TRAE_ACCESS_TOKEN` | 是 | 签到用；过期后手动更新这个 Secret |
 | `TRAE_UID` / `TRAE_DEVICE_ID` | 否 | 用户 ID / 客户端真实设备号 |
+
+未填 `TRAE_ACCESS_TOKEN` 时，Actions 会直接运行失败，不再跳过 Trae。
 
 3. 推送代码（**不要** push `config.json`）：
 
@@ -117,13 +118,13 @@ git push -u origin main
 
 4. Actions 页面选中 **WorkBuddy + Trae Daily Checkin**，点 **Run workflow** 手动验收一次。
 
-**定时策略**：设了北京时间 09:17 / 12:43 / 20:29 三个错峰时段。GitHub 定时是 best-effort，整点与高峰期可能延迟或跳过，多点备份 + 脚本幂等可以兜底。改时间按「北京时间 − 8 = UTC」换算，用零碎分钟。云端 Trae 续期需要设备私钥（只在你本机），所以 Secret 里的 accessToken 过期后需本地运行一次更新缓存，或重新填入新 token。
+**定时策略**：设了北京时间 09:17 / 12:43 / 20:29 三个错峰时段。GitHub 定时是 best-effort，整点与高峰期可能延迟或跳过，多点备份 + 脚本幂等可以兜底。改时间按「北京时间 − 8 = UTC」换算，用零碎分钟。云端 Trae 只用 `TRAE_ACCESS_TOKEN`，不做自动续期；过期后直接手动更新这个 Secret 即可。
 
 ## 安全提醒
 
 - `config.json`、`.trae_token_cache.json`、`.trae_checkin_state.json` 已在 `.gitignore` 中，**永远不要提交**；Token 只放本地和 GitHub Secrets。
 - `access_token` / `refreshToken` 等同于完整登录态，不要发到群聊、论坛或博客。
-- Trae 的 `refreshToken` 是轮换链：不要同时在多个地方用同一账号签到，否则会互相把对方的 token 顶掉。
+- 本地 Trae 的 `refreshToken` 是轮换链：不要同时在多个地方用同一账号签到，否则会互相把对方的 token 顶掉。
 - 仓库连续 60 天无提交活动，GitHub 会自动禁用定时任务，每隔一两个月手动 Run workflow 一次。
 - 请控制频率为每天一次，不要用于批量刷取。
 - 两个签到模块均为非官方工具，仅用于个人自有账号；接口和加密格式可能随客户端版本变化。

@@ -30,8 +30,7 @@ jobs:
           WORKBUDDY_UID: ${{ secrets.WORKBUDDY_UID }}
           WORKBUDDY_DOMAIN: ${{ secrets.WORKBUDDY_DOMAIN }}
           WORKBUDDY_ENTERPRISE_ID: ${{ secrets.WORKBUDDY_ENTERPRISE_ID }}
-          # Trae（新增，可选；不填则云端跳过 Trae 签到）
-          TRAE_REFRESH_TOKEN: ${{ secrets.TRAE_REFRESH_TOKEN }}
+          # Trae（必选；只用 accessToken，过期后手动更新 Secret）
           TRAE_ACCESS_TOKEN: ${{ secrets.TRAE_ACCESS_TOKEN }}
           TRAE_UID: ${{ secrets.TRAE_UID }}
           TRAE_DEVICE_ID: ${{ secrets.TRAE_DEVICE_ID }}

@@ -1358,32 +1358,16 @@ def run_one(acc: dict, local: dict | None, state: dict, force: bool = False,
 
 # ------------------------------------------------------------------ 账号来源
 
-def env_accounts():
-    raw = os.getenv("TRAE_ACCOUNTS", "").strip()
-    accounts = []
-    if raw:
-        try:
-            items = json.loads(raw)
-            if isinstance(items, list):
-                for item in items:
-                    if isinstance(item, dict) and (item.get("refreshToken") or item.get("accessToken")):
-                        accounts.append({"accessToken": str(item.get("accessToken") or "").strip(),
-                                         "refreshToken": str(item.get("refreshToken") or "").strip(),
-                                         "uid": str(item.get("uid") or "").strip(),
-                                         "name": str(item.get("name") or "环境变量账号").strip(),
-                                         "deviceId": str(item.get("deviceId") or "").strip(),
-                                         "_local": False})
-        except Exception as e:
-            log(f"[!] TRAE_ACCOUNTS 解析失败：{e}")
-    if not accounts:
-        refresh_token = os.getenv("TRAE_REFRESH_TOKEN", "").strip()
-        access_token = os.getenv("TRAE_ACCESS_TOKEN", "").strip()
-        if refresh_token or access_token:
-            accounts.append({"accessToken": access_token, "refreshToken": refresh_token,
-                             "uid": os.getenv("TRAE_UID", "").strip(),
-                             "name": os.getenv("TRAE_NAME", "环境变量账号").strip(),
-                             "deviceId": os.getenv("TRAE_DEVICE_ID", "").strip(), "_local": False})
-    return accounts
+def env_account() -> dict | None:
+    """单账号环境变量凭证。"""
+    refresh_token = os.getenv("TRAE_REFRESH_TOKEN", "").strip()
+    access_token = os.getenv("TRAE_ACCESS_TOKEN", "").strip()
+    if not (refresh_token or access_token):
+        return None
+    return {"accessToken": access_token, "refreshToken": refresh_token,
+            "uid": os.getenv("TRAE_UID", "").strip(),
+            "name": os.getenv("TRAE_NAME", "环境变量账号").strip(),
+            "deviceId": os.getenv("TRAE_DEVICE_ID", "").strip(), "_local": False}
 
 
 def config_account():
@@ -1466,42 +1450,34 @@ def run_trae(argv=None) -> int:
     log("=" * 58)
 
     local = local_account()
-    accounts = env_accounts()
-    if accounts:
-        log(f"  凭证来源：环境变量 / TRAE_ACCOUNTS（{len(accounts)} 个账号）")
+    acc = env_account()
+    if acc:
+        log("  凭证来源：环境变量 Secrets")
     else:
-        cfg = config_account()
-        if cfg:
-            accounts = [cfg]
+        acc = config_account()
+        if acc:
             log("  凭证来源：config.json")
-        elif local:
-            accounts = [local]
-            log(f"  凭证来源：本机 {local['_source']}")
         else:
-            if is_ci():
-                log("[跳过] 云端未配置 Trae Secrets，按文档跳过 Trae 签到（不计为失败）")
-                return 2
-            log("[x] 未找到任何可用凭证。请先在 Trae 客户端登录一次，或设置 TRAE_REFRESH_TOKEN。")
-            return 1
+            acc = local
+            if acc:
+                log(f"  凭证来源：本机 {acc['_source']}")
+            else:
+                if is_ci():
+                    log("[跳过] 云端未配置 Trae Secrets，按文档跳过 Trae 签到（不计为失败）")
+                    return 2
+                log("[x] 未找到任何可用凭证。请先在 Trae 客户端登录一次，或设置 TRAE_REFRESH_TOKEN。")
+                return 1
 
     state = load_state()
-    results = []
-    for acc in accounts:
-        try:
-            for other in accounts:
-                if other is not acc and other.get("_local"):
-                    local = other
-            results.append(run_one(acc, local, state, force=force, status_only=status_only))
-        except Exception as e:
-            results.append({"name": str(acc.get("name") or "账号"), "status": "异常",
-                            "detail": f"{type(e).__name__}: {e}"})
-
+    try:
+        result = run_one(acc, local, state, force=force, status_only=status_only)
+    except Exception as e:
+        result = {"name": str(acc.get("name") or "账号"), "status": "异常",
+                  "detail": f"{type(e).__name__}: {e}"}
     log("-" * 58)
-    for r in results:
-        log(f"  [{r['status']}] {r['name']}：{r['detail']}")
-    ok = sum(1 for r in results if r["status"] in ("签到成功", "已签到", "今日已签", "今日未签", "未开放"))
-    log(f"  合计：{ok}/{len(results)} 完成")
+    log(f"  [{result['status']}] {result['name']}：{result['detail']}")
     log("-" * 58)
+    ok = result["status"] in ("签到成功", "已签到", "今日已签", "今日未签", "未开放")
     return 0 if ok else 1
 
 

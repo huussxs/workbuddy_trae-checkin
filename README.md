@@ -20,7 +20,6 @@ Python 标准库单文件脚本 + GitHub Actions 定时任务：**一条命令**
 - **自动续期**：`accessToken` 过期时用 `refreshToken` 换新，带 ECDSA P-256 设备证明；轮换后的 token 写入缓存
 - **抗 9074**：使用客户端真实设备号；命中限流记冷却，交给下一轮补签
 - **幂等**：当天成功结果写入状态文件，重复运行零请求
-- **多账号**：支持 `TRAE_ACCOUNTS` JSON 数组
 
 两个模块彼此隔离：任一模块异常都不影响另一模块的结果。
 
@@ -74,19 +73,11 @@ WorkBuddy 凭证读取优先级：
 
 Trae 凭证读取优先级：
 
-1. 环境变量 `TRAE_ACCOUNTS` / `TRAE_REFRESH_TOKEN`、`TRAE_ACCESS_TOKEN`
+1. 环境变量 `TRAE_REFRESH_TOKEN` / `TRAE_ACCESS_TOKEN`（单账号）
 2. `config.json` 中**含 `refresh_token` 字段**的 Trae 配置（旧的 WorkBuddy 配置会被自动忽略）
 3. 本机 `storage.json` 自动解密（日常唯一需要的方式）
 
-`TRAE_ACCOUNTS` 多账号示例：
-
-```json
-[
-  {"name": "账号A", "refreshToken": "xxx=.18dxxx", "accessToken": "eyJ...", "uid": "123", "deviceId": "16位数字"}
-]
-```
-
-`accessToken` 可省略（脚本用 `refreshToken` 续期）；`deviceId` 省略时用本机真实设备号。
+环境变量中 `accessToken` 可省略（脚本用 `refreshToken` 续期）；`deviceId` 省略时用本机真实设备号。
 
 ## 部署到 GitHub Actions
 
@@ -107,9 +98,8 @@ Trae 凭证读取优先级：
 
 | Secret 名称 | 必填 | 说明 |
 | --- | --- | --- |
-| `TRAE_ACCOUNTS` | 二选一 | 上面的 JSON 数组，推荐 |
-| `TRAE_REFRESH_TOKEN` | 二选一 | 单账号写法，与 `TRAE_ACCOUNTS` 互斥 |
-| `TRAE_ACCESS_TOKEN` | 否 | 单账号 accessToken，可省略（用 refreshToken 续期） |
+| `TRAE_REFRESH_TOKEN` | 二选一 | 推荐；用于自动续期 |
+| `TRAE_ACCESS_TOKEN` | 二选一 | 与 refreshToken 至少一个；过期需手动更新 |
 | `TRAE_UID` / `TRAE_DEVICE_ID` | 否 | 用户 ID / 客户端真实设备号 |
 
 3. 推送代码（**不要** push `config.json`）：
@@ -135,7 +125,7 @@ git push -u origin main
 - `access_token` / `refreshToken` 等同于完整登录态，不要发到群聊、论坛或博客。
 - Trae 的 `refreshToken` 是轮换链：不要同时在多个地方用同一账号签到，否则会互相把对方的 token 顶掉。
 - 仓库连续 60 天无提交活动，GitHub 会自动禁用定时任务，每隔一两个月手动 Run workflow 一次。
-- 请控制频率为每天一次，不要用于多账号批量刷取。
+- 请控制频率为每天一次，不要用于批量刷取。
 - 两个签到模块均为非官方工具，仅用于个人自有账号；接口和加密格式可能随客户端版本变化。
 
 ## 参考

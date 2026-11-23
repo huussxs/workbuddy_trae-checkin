@@ -1,32 +1,38 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-WorkBuddy 每日自动签到 + 派猫猫旅行并领回礼物（单文件版）。
+WorkBuddy 每日签到 + 猫猫旅行  ＋  Trae 每日签到（单文件版，纯标准库）。
 
-本地：直接 `python checkin.py` 即可。脚本会自行从本机登录态解密出明文 token
-      （以无窗口的 Node 子进程调用客户端自带运行时，不需要打开/登录 WorkBuddy），
-      遇到 401 自动刷新并重试，无需任何前置手动步骤。
-      `python checkin.py --refresh` 可只刷新 token 不执行签到。
-云端：GitHub Actions 只认环境变量 Secrets，绝不读取本机登录态或启动客户端。
+本地：直接 `python checkin.py` 即可，一条命令跑完两条产品线：
+      · WorkBuddy：从本机登录态后台解密 token（无窗口 Node 子进程），签到 + 猫猫旅行；
+      · Trae：直接离线解密 storage.json 里的凭据与设备号，签到领积分。
+      两者都不需要提前打开或登录客户端。
+      `python checkin.py --refresh` 可只刷新 WorkBuddy token 不执行签到。
+      `python checkin.py --status` 只读查 Trae 今日状态；`--force` 忽略当日状态文件。
+云端：GitHub Actions 只认环境变量 Secrets，不读取本机登录态、不启动客户端。
 
 设计要点：
-  1. 一次运行做两件事：签到领积分、猫猫旅行领礼物/派出；
-  2. 幂等：先查状态，已签不重领、在途中不重派；
-  3. 失败隔离：猫猫模块任何异常都不影响签到结论；
-  4. token 只在内存与 config.json 中流转，日志脱敏，不落命令行。
+  1. 两个模块彼此隔离：任一模块异常都不影响另一模块的结果；
+  2. 幂等：先查状态，已签不重领；Trae 当天成功结果记入状态文件；
+  3. 猫猫模块异常不影响 WorkBuddy 签到结论；
+  4. token 只在内存与本地文件中流转，日志脱敏，不落命令行。
 纯标准库，零第三方依赖。
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
+import platform
+import random
 import re
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 API_BASE = os.environ.get("WORKBUDDY_ENDPOINT", "https://www.codebuddy.cn").rstrip("/")
@@ -56,6 +62,11 @@ _MAC_AUTH_FILE = (
     / "Data/Public/auth/workbuddy-desktop.info"
 )
 _CLOUD_CONFIG_FILE = Path(__file__).resolve().parent / "config.json"
+
+# Trae 模块的本地缓存 / 状态文件
+HERE = Path(__file__).resolve().parent
+CACHE_FILE = HERE / ".trae_token_cache.json"
+STATE_FILE = HERE / ".trae_checkin_state.json"
 
 # 固定代码只出现在 argv；加密信封走 stdin，构建材料不出本进程。仅支持 sym-v1 / suite 1。
 # 以 ELECTRON_RUN_AS_NODE=1 启动客户端二进制，不打开应用窗口，也不需要用户先登录。
@@ -689,9 +700,715 @@ def run_buddy(headers, do_depart: bool = True):
         return {"result": "ERROR", "report": f"猫猫模块异常（{type(e).__name__}: {e}）"}
 
 
+# ========================= Trae 签到模块（新增，原 WorkBuddy 功能完整保留） =========================
+UG_HOST = "https://api.trae.cn"
+OAUTH_HOST = "https://api.trae.com.cn"
+EP_STATUS = UG_HOST + "/trae/api/v2/ug/checkin_credits/status"
+EP_CLAIM = UG_HOST + "/trae/api/v2/ug/checkin_credits/claim"
+EP_EXCHANGE_NEW = UG_HOST + "/trae/api/v3/oauth/ExchangeToken"
+EP_EXCHANGE_OLD = OAUTH_HOST + "/cloudide/api/v3/trae/oauth/ExchangeToken"
+
+CLIENT_ID_OLD = "en1oxy7wnw8j9n"
+CLIENT_ID_DESKTOP = "ono9krqynydwx5"
+IDE_VERSION = "1.107.1"
+UA = "Trae/" + IDE_VERSION
+REQ_BODY = '{"req_source": 1}'
+
+AUTH_FAIL_CODES = (1001, 1002, 20405, 401, 403)
+ALREADY_CODES = (9004, 9095)
+RATE_CODE = 9074
+RATE_HTTP = (429, 500, 502, 503, 504)
+TIMEOUT = 30
+DEVICE_RE = re.compile(r"^\d{12,20}$")
+TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/-]+=*$")
+BJ_TZ = timezone(timedelta(hours=8))
+
+STORAGE_KEY = "iCubeAuthInfo://icube.cloudide"
+SALT_A = bytes([82, 9, 106, 213, 48, 54, 165, 56, 191, 64, 163, 158, 129, 243, 215, 251,
+                124, 227, 57, 130, 155, 47, 255, 135, 52, 142, 67, 68, 196, 222, 233, 203,
+                84, 123, 148, 50, 166, 194, 35, 61, 238, 76, 149, 11, 66, 250, 195, 78,
+                8, 46, 161, 102, 40, 217, 36, 178, 118, 91, 162, 73, 109, 139, 209, 37])
+SALT_B = bytes([31, 221, 168, 51, 136, 7, 199, 49, 177, 18, 16, 89, 39, 128, 236, 95,
+                96, 81, 127, 169, 25, 181, 74, 13, 45, 229, 122, 159, 147, 201, 156, 239,
+                160, 224, 59, 77, 174, 42, 245, 176, 200, 235, 187, 60, 131, 83, 153, 97,
+                23, 43, 4, 126, 186, 119, 214, 38, 225, 105, 20, 99, 85, 33, 12, 125])
+SALT_AES = bytes(a ^ b for a, b in zip(SALT_A, SALT_B))
+
+
+def mask(value) -> str:
+    text = str(value or "")
+    return text[:8] + "..." + text[-6:] if len(text) > 22 else (text or "-")
+
+
+def today() -> str:
+    return datetime.now(BJ_TZ).strftime("%Y-%m-%d")
+
+
+# ------------------------------------------------------------------ AES-128-CBC（纯标准库）
+
+def _gmul(a: int, b: int) -> int:
+    p = 0
+    for _ in range(8):
+        if b & 1:
+            p ^= a
+        hi = a & 0x80
+        a = (a << 1) & 0xFF
+        if hi:
+            a ^= 0x1B
+        b >>= 1
+    return p
+
+
+def _build_sbox() -> list[int]:
+    inv = [0] * 256
+    for i in range(1, 256):
+        for j in range(1, 256):
+            if _gmul(i, j) == 1:
+                inv[i] = j
+                break
+    box = [0] * 256
+    for i in range(256):
+        x, s = inv[i] if i else 0, inv[i] if i else 0
+        for _ in range(4):
+            x = ((x << 1) | (x >> 7)) & 0xFF
+            s ^= x
+        box[i] = s ^ 0x63
+    return box
+
+
+SBOX = _build_sbox()
+INV_SBOX = [0] * 256
+for _i, _v in enumerate(SBOX):
+    INV_SBOX[_v] = _i
+RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36]
+
+
+def _aes_expand(key: bytes) -> list[list[int]]:
+    w = [list(key[i * 4:i * 4 + 4]) for i in range(4)]
+    for i in range(4, 44):
+        t = w[i - 1][:]
+        if i % 4 == 0:
+            t = [SBOX[b] for b in t[1:] + t[:1]]
+            t[0] ^= RCON[i // 4 - 1]
+        w.append([w[i - 4][j] ^ t[j] for j in range(4)])
+    return w
+
+
+def _round_key(w, r: int) -> list[int]:
+    words = w[r * 4:r * 4 + 4]
+    return [words[c][k] for c in range(4) for k in range(4)]
+
+
+def _inv_shift(s: list[int]) -> list[int]:
+    return [s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11],
+            s[8], s[5], s[2], s[15], s[12], s[9], s[6], s[3]]
+
+
+def _inv_mix(s: list[int]) -> list[int]:
+    out = []
+    for c in range(4):
+        a = s[c * 4:c * 4 + 4]
+        out += [_gmul(a[0], 14) ^ _gmul(a[1], 11) ^ _gmul(a[2], 13) ^ _gmul(a[3], 9),
+                _gmul(a[0], 9) ^ _gmul(a[1], 14) ^ _gmul(a[2], 11) ^ _gmul(a[3], 13),
+                _gmul(a[0], 13) ^ _gmul(a[1], 9) ^ _gmul(a[2], 14) ^ _gmul(a[3], 11),
+                _gmul(a[0], 11) ^ _gmul(a[1], 13) ^ _gmul(a[2], 9) ^ _gmul(a[3], 14)]
+    return out
+
+
+def aes128_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+    w = _aes_expand(key)
+    out, prev = bytearray(), list(iv)
+    for off in range(0, len(data), 16):
+        block = list(data[off:off + 16])
+        if len(block) != 16:
+            raise ValueError("密文长度不是 16 的倍数")
+        s = [a ^ b for a, b in zip(block, _round_key(w, 10))]
+        for r in range(9, 0, -1):
+            s = _inv_shift(s)
+            s = [INV_SBOX[b] for b in s]
+            s = [a ^ b for a, b in zip(s, _round_key(w, r))]
+            s = _inv_mix(s)
+        s = _inv_shift(s)
+        s = [INV_SBOX[b] for b in s]
+        s = [a ^ b for a, b in zip(s, _round_key(w, 0))]
+        out.extend(a ^ b for a, b in zip(s, prev))
+        prev = block
+    return bytes(out)
+
+
+def decrypt_storage_value(value: str) -> str:
+    """解 Trae storage.json 里的 tc 信封（AES-128-CBC + SHA512 校验）。"""
+    buf = base64.b64decode(value.strip())
+    if len(buf) < 38:
+        raise ValueError("凭据信封过短")
+    header = buf[:6]
+    if header == bytes([18, 57, 32, 32, 2, 3]):
+        raise ValueError("AES_PRIVATE 信封不支持，请改用 refreshToken 方式配置")
+    if header != bytes([0x74, 0x63, 0x05, 0x10, 0, 0]):
+        raise ValueError("未知信封类型: " + header.hex())
+    digest = hashlib.sha512(buf[6:38]).digest()
+    final = hashlib.sha512(digest + SALT_AES).digest()
+    plain = aes128_cbc_decrypt(final[:16], final[16:32], buf[38:])[64:]
+    pad = plain[-1] if plain else 0
+    if 1 <= pad <= 16:
+        plain = plain[:-pad]
+    else:
+        plain = plain.rstrip(b"\x00").rstrip()
+    return plain.decode("utf-8", "replace")
+
+
+# ------------------------------------------------------------------ 本机凭据
+
+def storage_paths():
+    override = os.getenv("TRAE_STORAGE_PATH", "").strip()
+    if override:
+        if os.path.isfile(override):
+            yield override
+        return
+    home = os.path.expanduser("~")
+    appdata = os.getenv("APPDATA") or os.path.join(home, "AppData", "Roaming")
+    names = ("Trae CN", "TRAE SOLO CN", "TRAE SOLO", "Trae")
+    sub = ("User", "globalStorage", "storage.json")
+    for base in (appdata, os.path.join(home, "Library", "Application Support"),
+                 home, os.path.join(home, ".config")):
+        for name in names + (".trae-cn", ".trae"):
+            p = os.path.join(base, name, *sub)
+            if os.path.isfile(p):
+                yield p
+
+
+def valid_device_id(value) -> bool:
+    return bool(DEVICE_RE.match(str(value or "").strip()))
+
+
+def device_id_in(storage: dict) -> str:
+    prefix = "iCubeAuthInfo://icube-dc:"
+    for key, value in storage.items():
+        if key.startswith(prefix) and valid_device_id(key[len(prefix):]):
+            return key[len(prefix):].strip()
+        if key.rstrip(":") == "iCubeAuthInfo://icube-dc" and valid_device_id(value):
+            return str(value).strip()
+    return ""
+
+
+def parse_auth(value: str) -> dict:
+    text = value.strip()
+    if not text.startswith("{"):
+        text = decrypt_storage_value(text)
+    return json.loads(text)
+
+
+def local_account():
+    """从本机 storage.json 解出账号、设备号和续期所需的设备密钥。"""
+    for path in storage_paths():
+        try:
+            storage = json.loads(Path(path).read_text(encoding="utf-8"))
+        except Exception as e:
+            log(f"  · 读取 {path} 失败：{e}")
+            continue
+        enc = storage.get(STORAGE_KEY)
+        did = device_id_in(storage)
+        if not enc:
+            log(f"  · {path} 没有 {STORAGE_KEY}，跳过")
+            continue
+        try:
+            auth = parse_auth(enc)
+        except Exception as e:
+            log(f"  · {path} 凭据解密失败：{e}")
+            continue
+        token = str(auth.get("token") or "").strip()
+        refresh = str(auth.get("refreshToken") or "").strip()
+        if not (token or refresh):
+            continue
+        keys = None
+        if did:
+            dev_enc = storage.get(f"iCubeAuthInfo://icube-dc:{did}")
+            if dev_enc:
+                try:
+                    dev = json.loads(decrypt_storage_value(dev_enc.strip()))
+                    priv = str(dev.get("privateKeyPEM") or "").replace("\\n", "\n").strip()
+                    pub = str(dev.get("publicKeyPEM") or "").replace("\\n", "\n").strip()
+                    if priv and pub:
+                        keys = {"deviceId": did, "privateKeyPem": priv, "publicKeyPem": pub,
+                                "machineId": str(storage.get("telemetry.machineId") or "").strip()}
+                except Exception:
+                    pass
+        return {
+            "accessToken": token, "refreshToken": refresh,
+            "uid": str(auth.get("userId") or "").strip(),
+            "name": str(auth.get("nickname") or "").strip() or "本地账号",
+            "deviceId": did, "_keys": keys, "_local": True,
+            "expiredAt": str(auth.get("expiredAt") or "").strip(),
+            "_source": path,
+        }
+    return None
+
+
+# ------------------------------------------------------------------ ECDSA P-256 设备证明
+
+P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff
+P256_A = P256_P - 3
+P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+P256_GX = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296
+P256_GY = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5
+
+
+def _der_tlv(buf: bytes, i: int):
+    tag, i = buf[i], i + 1
+    length, i = buf[i], i + 1
+    if length & 0x80:
+        n = length & 0x7F
+        length = int.from_bytes(buf[i:i + n], "big")
+        i += n
+    return tag, buf[i:i + length], i + length
+
+
+def ec_private_scalar(pem: str) -> int:
+    body = base64.b64decode("".join(l.strip() for l in pem.splitlines() if "---" not in l))
+    try:
+        _, outer, _ = _der_tlv(body, 0)
+        i = 0
+        _, _, i = _der_tlv(outer, i)
+        _, _, i = _der_tlv(outer, i)
+        _, octets, i = _der_tlv(outer, i)
+        _, inner, _ = _der_tlv(octets, 0)
+        j = 0
+        _, _, j = _der_tlv(inner, j)
+        _, scalar, j = _der_tlv(inner, j)
+        return int.from_bytes(scalar, "big")
+    except Exception:
+        _, outer, _ = _der_tlv(body, 0)
+        i = 0
+        _, _, i = _der_tlv(outer, i)
+        _, scalar, i = _der_tlv(outer, i)
+        return int.from_bytes(scalar, "big")
+
+
+def _ec_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and (y1 + y2) % P256_P == 0:
+        return None
+    if p1 == p2:
+        lam = (3 * x1 * x1 + P256_A) * pow(2 * y1, -1, P256_P) % P256_P
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, -1, P256_P) % P256_P
+    x3 = (lam * lam - x1 - x2) % P256_P
+    return x3, (lam * (x1 - x3) - y1) % P256_P
+
+
+def _ec_mul(k: int, point):
+    result = None
+    while k:
+        if k & 1:
+            result = _ec_add(result, point)
+        point = _ec_add(point, point)
+        k >>= 1
+    return result
+
+
+def _der_sig(r: int, s: int) -> bytes:
+    def enc(x: int) -> bytes:
+        b = x.to_bytes(32, "big").lstrip(b"\x00") or b"\x00"
+        if b[0] & 0x80:
+            b = b"\x00" + b
+        return b"\x02" + bytes([len(b)]) + b
+    payload = enc(r) + enc(s)
+    return b"\x30" + bytes([len(payload)]) + payload
+
+
+def ec_sign(pem: str, data: bytes) -> str:
+    d = ec_private_scalar(pem)
+    z = int.from_bytes(hashlib.sha256(data).digest(), "big")
+    while True:
+        k = int.from_bytes(os.urandom(32), "big") % (P256_N - 1) + 1
+        x1, _ = _ec_mul(k, (P256_GX, P256_GY))
+        r = x1 % P256_N
+        if not r:
+            continue
+        s = (pow(k, -1, P256_N) * (z + r * d)) % P256_N
+        if not s:
+            continue
+        if s > P256_N // 2:
+            s = P256_N - s
+        return base64.b64encode(_der_sig(r, s)).decode("ascii")
+
+
+def device_proof(path: str, refresh: str, keys: dict, client_id: str, platform_code: str):
+    ts = int(time.time())
+    nonce = os.urandom(16).hex()
+    canonical = "\n".join(["POST", path, client_id, refresh, str(ts), nonce])
+    proof = {"Timestamp": ts, "Nonce": nonce,
+             "Signature": ec_sign(keys["privateKeyPem"], canonical.encode("utf-8"))}
+    info = {"DeviceID": keys.get("deviceId") or "", "MachineID": keys.get("machineId") or "",
+            "PlatformCode": platform_code, "DeviceType": "PC",
+            "DeviceName": os.getenv("TRAE_DEVICE_NAME", "").strip() or platform.node() or "PC",
+            "DeviceModel": os.getenv("TRAE_DEVICE_MODEL", "").strip(),
+            "ClientVersion": IDE_VERSION, "DevicePublicKey": keys["publicKeyPem"],
+            "DeviceBrand": os.getenv("TRAE_DEVICE_BRAND", "").strip(), "DeviceCPU": "",
+            "OSInfo": platform.system() or "Windows", "OSVersion": platform.release() or ""}
+    return proof, info
+
+
+# ------------------------------------------------------------------ 缓存 / 状态 / HTTP
+
+def _load_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_json(path: Path, data: dict) -> None:
+    try:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception as e:
+        log(f"  · 写入 {path.name} 失败：{e}")
+
+
+def load_state() -> dict:
+    state = _load_json(STATE_FILE)
+    if state.get("date") != today():
+        state = {"date": today(), "done": {}, "cooldown": {}}
+    state.setdefault("done", {})
+    state.setdefault("cooldown", {})
+    return state
+
+
+def apply_cache(acc: dict) -> None:
+    cache = _load_json(CACHE_FILE)
+    if not cache:
+        return
+    uid = str(acc.get("uid") or "").strip()
+    if not uid:
+        return
+    rec = cache.get(uid)
+    if not isinstance(rec, dict) or not rec.get("accessToken"):
+        return
+    if int(rec.get("expiresAt") or 0) >= jwt_exp(acc.get("accessToken") or ""):
+        acc["accessToken"] = rec["accessToken"]
+        if rec.get("refreshToken"):
+            acc["refreshToken"] = rec["refreshToken"]
+        log(f"  · 使用缓存中续期后的 token（{mask(acc['accessToken'])}）")
+
+
+def save_token(acc: dict) -> None:
+    uid = str(acc.get("uid") or "").strip()
+    if not uid or not acc.get("accessToken"):
+        return
+    cache = _load_json(CACHE_FILE)
+    cache[uid] = {"accessToken": acc["accessToken"], "refreshToken": acc.get("refreshToken") or "",
+                  "expiresAt": jwt_exp(acc["accessToken"]), "updatedAt": int(time.time())}
+    _save_json(CACHE_FILE, cache)
+
+
+def jwt_exp(token: str) -> int:
+    try:
+        part = token.split(".")[1]
+        payload = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        for key in ("exp", "TokenExpireAt", "tokenExpireAt"):
+            raw = payload.get(key)
+            if raw in (None, ""):
+                continue
+            value = float(str(raw).strip())
+            return int(value / 1000 if value > 10 ** 11 else value)
+    except Exception:
+        pass
+    return 0
+
+
+def jwt_uid(token: str) -> str:
+    try:
+        part = token.split(".")[1]
+        payload = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        return str((payload.get("data") or {}).get("id") or "")
+    except Exception:
+        return ""
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def post_json(url: str, headers: dict, body: str = REQ_BODY, timeout: int = TIMEOUT):
+    req = urllib.request.Request(url, data=body.encode("utf-8"), headers=headers, method="POST")
+    try:
+        with _OPENER.open(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")
+    except Exception as e:
+        return -1, f"{type(e).__name__}: {e}"
+
+
+# ------------------------------------------------------------------ Token 续期
+
+def refresh(acc: dict) -> bool:
+    refresh_token = str(acc.get("refreshToken") or "").strip()
+    if not refresh_token:
+        log("  · 没有 refreshToken，无法自动续期")
+        return False
+    keys = acc.get("_keys") if acc.get("_local") else None
+    if not (keys and keys.get("privateKeyPem") and keys.get("publicKeyPem")):
+        keys = None
+    status, text = -1, ""
+    if keys:
+        path = "/trae/api/v3/oauth/ExchangeToken"
+        combos = [(CLIENT_ID_DESKTOP, "IDE_PC"), (CLIENT_ID_OLD, "IDE_PC"), (CLIENT_ID_OLD, "SOLO_PC")]
+        for cid, pcode in combos:
+            try:
+                proof, info = device_proof(path, refresh_token, keys, cid, pcode)
+            except Exception as e:
+                log(f"  · 设备签名失败：{e}")
+                return False
+            payload = json.dumps({"ClientID": cid, "ClientSecret": "", "RefreshToken": refresh_token,
+                                  "DeviceInfo": info, "DeviceProof": proof, "IDEVersion": IDE_VERSION})
+            status, text = post_json(EP_EXCHANGE_NEW,
+                                     {"Content-Type": "application/json", "x-cloudide-token": ""}, payload)
+            if 200 <= status < 400:
+                break
+            log(f"  · 续期 {cid}/{pcode} 失败（HTTP {status} {text[:120]}）")
+            if "10101" not in text and "20403" not in text:
+                break
+    else:
+        payload = json.dumps({"ClientID": CLIENT_ID_OLD, "RefreshToken": refresh_token,
+                              "ClientSecret": "-", "UserID": ""})
+        status, text = post_json(EP_EXCHANGE_OLD, {"Content-Type": "application/json",
+                                                    "Accept": "application/json", "User-Agent": UA}, payload)
+    try:
+        result = json.loads(text)["Result"]
+        token, new_refresh = result.get("Token"), result.get("RefreshToken")
+        if not token:
+            raise ValueError("响应里没有 Token")
+    except Exception as e:
+        log(f"  · 续期解析失败：{e} / {text[:120]}")
+        return False
+    acc["accessToken"] = token
+    if new_refresh:
+        acc["refreshToken"] = new_refresh
+    acc["uid"] = acc.get("uid") or jwt_uid(token)
+    save_token(acc)
+    log(f"  · token 已续期并写入缓存（{mask(token)}）")
+    return True
+
+
+def ensure_token(acc: dict) -> bool:
+    exp = jwt_exp(acc.get("accessToken") or "")
+    if exp and exp - int(time.time()) > 300:
+        return True
+    if exp:
+        log("  · accessToken 已过期或即将过期，尝试续期…")
+    return refresh(acc)
+
+
+# ------------------------------------------------------------------ 签到
+
+def headers_for(acc: dict) -> dict:
+    headers = {
+        "Authorization": "Cloud-IDE-JWT " + acc["accessToken"],
+        "X-User-Region": "CN",
+        "User-Agent": UA,
+        "Content-Type": "application/json",
+        "Accept": "*/*",
+    }
+    did = str(acc.get("deviceId") or "").strip()
+    if did:
+        headers["x-device-id"] = did          # 只能发小写这一个头
+    headers["x-device-type"] = platform.system() or "Windows"
+    headers["x-os-version"] = platform.version() or "10.0.19045"
+    headers["x-app-version"] = IDE_VERSION
+    return headers
+
+
+def status_of(acc: dict):
+    status, text = post_json(EP_STATUS, headers_for(acc))
+    try:
+        data = json.loads(text)
+    except Exception:
+        return {"ok": None, "code": -1, "raw": text[:120]}
+    if isinstance(data.get("data"), dict) and "checked_in" not in data:
+        data = dict(data, **data["data"])
+    code = data.get("code", -1)
+    if status < 0 or status >= 400:
+        return {"ok": None, "code": code, "raw": text[:120]}
+    credits = data.get("credits")
+    if not isinstance(credits, (int, float)) or credits <= 0:
+        credits = data.get("extra_credits")
+    return {"ok": bool(data.get("checked_in", False)), "code": code,
+            "credits": credits if isinstance(credits, (int, float)) else None,
+            "enable": data.get("enable"), "raw": text[:120]}
+
+
+def claim_once(acc: dict):
+    status, text = post_json(EP_CLAIM, headers_for(acc))
+    try:
+        data = json.loads(text)
+    except Exception:
+        return status, -1, text[:120], None
+    points = (data.get("data") or {}).get("points") if isinstance(data.get("data"), dict) else None
+    return status, data.get("code", -1), data.get("message") or text[:120], points
+
+
+def device_id_for(acc: dict, local: dict | None) -> str:
+    for value in (acc.get("deviceId"), local.get("deviceId") if local else ""):
+        if valid_device_id(value):
+            return str(value).strip()
+    seed = str(acc.get("uid") or acc.get("refreshToken") or "trae").strip()
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+    return str(int(digest[:16], 16) % (10 ** 16)).zfill(16)
+
+
+def cooldown_left(key: str, state: dict) -> int:
+    try:
+        until = time.mktime(time.strptime(state["cooldown"][key], "%Y-%m-%d %H:%M"))
+        return max(0, int(until - time.time()))
+    except Exception:
+        return 0
+
+
+def set_cooldown(key: str, state: dict, minutes: int) -> None:
+    state["cooldown"][key] = time.strftime("%Y-%m-%d %H:%M",
+                                           time.localtime(time.time() + minutes * 60))
+    _save_json(STATE_FILE, state)
+
+
+def run_one(acc: dict, local: dict | None, state: dict, force: bool = False,
+            status_only: bool = False) -> dict:
+    name = str(acc.get("name") or acc.get("uid") or "账号")
+    uid = str(acc.get("uid") or jwt_uid(acc.get("accessToken") or "") or name).strip()
+    key = uid or name
+    result = {"name": name, "uid": uid, "status": "失败", "detail": ""}
+    apply_cache(acc)
+
+    left = cooldown_left(key, state)
+    if left and not force and not status_only:
+        result.update(status="待重试", detail=f"9074 冷却中，剩余 {left} 分钟")
+        return result
+    if not force and not status_only and key in state["done"]:
+        cached = state["done"][key]
+        result.update(status=cached.get("status", "已签到"),
+                      detail=(cached.get("detail") or "今日已签到") + "（当日状态文件，未发请求）")
+        return result
+
+    acc["deviceId"] = device_id_for(acc, local)
+    log(f"  · 账号 {name}  设备号 {acc['deviceId']}")
+    if not ensure_token(acc):
+        result.update(status="凭证失效", detail="accessToken 不可用且续期失败，请重新登录 Trae")
+        return result
+
+    info = status_of(acc)
+    if info["code"] in AUTH_FAIL_CODES and acc.get("refreshToken"):
+        log("  · 状态查询鉴权失败，续期后重试一次…")
+        if refresh(acc):
+            info = status_of(acc)
+    if info["ok"] is None:
+        result.update(status="待重试", detail=f"状态查询未完成：{info['raw']}")
+        return result
+    if status_only:
+        result.update(status="今日已签" if info["ok"] else "今日未签",
+                      detail=f"积分 {info.get('credits', '-')}（只读查询）")
+        return result
+    if info["ok"]:
+        result.update(status="已签到", detail=f"今日已签过，积分 {info.get('credits', '-')}")
+        state["done"][key] = result | {"at": today()}
+        _save_json(STATE_FILE, state)
+        return result
+    if info["code"] in AUTH_FAIL_CODES:
+        result.update(status="鉴权失败", detail="token 无效且自动续期失败")
+        return result
+    if info.get("enable") is False:
+        result.update(status="未开放", detail="服务端返回 enable=false，未开放签到")
+        state["done"][key] = result | {"at": today()}
+        _save_json(STATE_FILE, state)
+        return result
+
+    http, code, message, points = claim_once(acc)
+    if code in AUTH_FAIL_CODES and acc.get("refreshToken") and refresh(acc):
+        http, code, message, points = claim_once(acc)
+
+    if code == 0:
+        after = status_of(acc)
+        if after["ok"] is not True:
+            result.update(status="待确认", detail=f"claim 返回成功但回查未确认（{after['raw']}），下轮重试")
+            set_cooldown(key, state, int(os.getenv("TRAE_COOLDOWN_MIN", "30")))
+            return result
+        result.update(status="签到成功",
+                      detail=f"本次 +{points if points is not None else info.get('credits', '?')} 积分，"
+                             f"当前 {after.get('credits', '-')}")
+    elif code in ALREADY_CODES:
+        result.update(status="已签到", detail=f"今日已签到（服务端 code={code}）")
+    elif code == RATE_CODE or http in RATE_HTTP:
+        minutes = int(os.getenv("TRAE_COOLDOWN_MIN", "30"))
+        set_cooldown(key, state, minutes)
+        result.update(status="待重试", detail=f"参与用户太多（code={code}），{minutes} 分钟后由下一轮补签")
+    else:
+        result.update(status="失败", detail=f"code={code}: {message}（HTTP {http}）")
+
+    if result["status"] in ("签到成功", "已签到"):
+        state["done"][key] = result | {"at": today()}
+        _save_json(STATE_FILE, state)
+    return result
+
+
+# ------------------------------------------------------------------ 账号来源
+
+def env_accounts():
+    raw = os.getenv("TRAE_ACCOUNTS", "").strip()
+    accounts = []
+    if raw:
+        try:
+            items = json.loads(raw)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and (item.get("refreshToken") or item.get("accessToken")):
+                        accounts.append({"accessToken": str(item.get("accessToken") or "").strip(),
+                                         "refreshToken": str(item.get("refreshToken") or "").strip(),
+                                         "uid": str(item.get("uid") or "").strip(),
+                                         "name": str(item.get("name") or "环境变量账号").strip(),
+                                         "deviceId": str(item.get("deviceId") or "").strip(),
+                                         "_local": False})
+        except Exception as e:
+            log(f"[!] TRAE_ACCOUNTS 解析失败：{e}")
+    if not accounts:
+        refresh_token = os.getenv("TRAE_REFRESH_TOKEN", "").strip()
+        access_token = os.getenv("TRAE_ACCESS_TOKEN", "").strip()
+        if refresh_token or access_token:
+            accounts.append({"accessToken": access_token, "refreshToken": refresh_token,
+                             "uid": os.getenv("TRAE_UID", "").strip(),
+                             "name": os.getenv("TRAE_NAME", "环境变量账号").strip(),
+                             "deviceId": os.getenv("TRAE_DEVICE_ID", "").strip(), "_local": False})
+    return accounts
+
+
+def config_account():
+    """兼容可选 config.json；只认含 refresh_token 的 Trae 配置，忽略旧 WorkBuddy 文件。"""
+    path = HERE / "config.json"
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not data.get("refresh_token"):
+            return None
+        return {"accessToken": str(data.get("access_token") or "").strip(),
+                "refreshToken": str(data["refresh_token"]).strip(),
+                "uid": str(data.get("uid") or "").strip(),
+                "name": str(data.get("name") or "config 账号").strip(),
+                "deviceId": str(data.get("device_id") or "").strip(), "_local": False}
+    except Exception as e:
+        log(f"[!] config.json 读取失败：{e}")
+        return None
+
+
+
 # ---------------------------------------------------------------- 主流程
 
-def main(argv: list[str] | None = None) -> int:
+def run_workbuddy(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     log("=" * 56)
     log(f"  WorkBuddy 每日签到 + 猫猫旅行 --- {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
@@ -738,6 +1455,87 @@ def main(argv: list[str] | None = None) -> int:
 
     # 整体成败只看签到：猫猫失败不污染签到结论
     return 0 if checkin_ok else 1
+
+
+def run_trae(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    force = "--force" in argv
+    status_only = "--status" in argv
+    log("=" * 58)
+    log("  Trae 每日自动签到（本地直读登录态，无需打开客户端）")
+    log("=" * 58)
+
+    local = local_account()
+    accounts = env_accounts()
+    if accounts:
+        log(f"  凭证来源：环境变量 / TRAE_ACCOUNTS（{len(accounts)} 个账号）")
+    else:
+        cfg = config_account()
+        if cfg:
+            accounts = [cfg]
+            log("  凭证来源：config.json")
+        elif local:
+            accounts = [local]
+            log(f"  凭证来源：本机 {local['_source']}")
+        else:
+            if is_ci():
+                log("[跳过] 云端未配置 Trae Secrets，按文档跳过 Trae 签到（不计为失败）")
+                return 2
+            log("[x] 未找到任何可用凭证。请先在 Trae 客户端登录一次，或设置 TRAE_REFRESH_TOKEN。")
+            return 1
+
+    state = load_state()
+    results = []
+    for acc in accounts:
+        try:
+            for other in accounts:
+                if other is not acc and other.get("_local"):
+                    local = other
+            results.append(run_one(acc, local, state, force=force, status_only=status_only))
+        except Exception as e:
+            results.append({"name": str(acc.get("name") or "账号"), "status": "异常",
+                            "detail": f"{type(e).__name__}: {e}"})
+
+    log("-" * 58)
+    for r in results:
+        log(f"  [{r['status']}] {r['name']}：{r['detail']}")
+    ok = sum(1 for r in results if r["status"] in ("签到成功", "已签到", "今日已签", "今日未签", "未开放"))
+    log(f"  合计：{ok}/{len(results)} 完成")
+    log("-" * 58)
+    return 0 if ok else 1
+
+
+
+def main(argv=None) -> int:
+    """一条命令跑完 WorkBuddy 签到/猫猫旅行 + Trae 签到；任一模块异常不影响另一模块。"""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    log("=" * 56)
+    log(f"  WorkBuddy + Trae 每日签到 --- {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    log(f"  模式：{'云端 (Secrets)' if is_ci() else '本地 (自动解密)'}")
+    log("=" * 56)
+
+    if "--refresh" in argv:
+        log("仅刷新 WorkBuddy token（不执行签到）…")
+        return 0 if refresh_token_from_local() else 1
+
+    wb_ok = False
+    try:
+        wb_ok = run_workbuddy(argv) == 0
+    except Exception as e:
+        log(f"[!] WorkBuddy 模块异常：{type(e).__name__}: {e}")
+
+    tr_rc = 1
+    try:
+        tr_rc = run_trae(argv)
+    except Exception as e:
+        log(f"[!] Trae 模块异常：{type(e).__name__}: {e}")
+    tr_ok, tr_skipped = tr_rc == 0, tr_rc == 2
+
+    log("-" * 56)
+    log(f"总结论：WorkBuddy {'成功' if wb_ok else '失败'} ｜ "
+        f"Trae {'成功' if tr_ok else '跳过' if tr_skipped else '失败'}")
+    log("-" * 56)
+    return 0 if wb_ok and (tr_ok or tr_skipped) else 1
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 {
-  "access_token": "运行 python checkin.py 自动填入（勿手贴加密信封）",
+  "access_token": "运行 python checkin.py --refresh 自动填入（勿手贴加密信封）",
   "account_name": "你的昵称",
   "uid": "可选，本地 auth 里的 account.uid",
   "domain": "www.workbuddy.cn",

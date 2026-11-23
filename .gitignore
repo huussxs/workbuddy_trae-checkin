@@ -1,5 +1,7 @@
 # 含登录态，禁止提交
 config.json
+.trae_token_cache.json
+.trae_checkin_state.json
 
 __pycache__/
 *.py[cod]

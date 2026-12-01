@@ -1,5 +1,6 @@
 # 含登录态，禁止提交
 config.json
+# 旧版缓存，已合并进 config.json，保留忽略防止误提交
 .trae_token_cache.json
 .trae_checkin_state.json
 

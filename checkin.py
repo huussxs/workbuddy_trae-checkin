@@ -25,7 +25,6 @@ import hashlib
 import json
 import os
 import platform
-import random
 import re
 import subprocess
 import sys
@@ -49,6 +48,7 @@ AUTH_TIMEOUT_SLICE = 45.0
 AUTH_TIMEOUT_STEP = 2.0
 INPUT_LIMIT = 65536
 OUTPUT_LIMIT = 65536
+# 两个模块的 token 形态一致，全脚本只定义一次；调用处用 fullmatch，无需再加锚点
 TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/-]+=*")
 
 _WIN_AUTH_FILE = (
@@ -64,9 +64,11 @@ _MAC_AUTH_FILE = (
 _CLOUD_CONFIG_FILE = Path(__file__).resolve().parent / "config.json"
 
 # Trae 模块的本地缓存 / 状态文件
+# 续期 token 统一存进 config.json 的 trae 字段；旧缓存文件仅用于一次性迁移
 HERE = Path(__file__).resolve().parent
-CACHE_FILE = HERE / ".trae_token_cache.json"
+LEGACY_CACHE_FILE = HERE / ".trae_token_cache.json"
 STATE_FILE = HERE / ".trae_checkin_state.json"
+TRAE_CONFIG_KEY = "trae"
 
 # 固定代码只出现在 argv；加密信封走 stdin，构建材料不出本进程。仅支持 sym-v1 / suite 1。
 # 以 ELECTRON_RUN_AS_NODE=1 启动客户端二进制，不打开应用窗口，也不需要用户先登录。
@@ -182,7 +184,10 @@ def log(msg: str) -> None:
     try:
         print(line, flush=True)
     except UnicodeEncodeError:
-        print(line.encode("utf-8", errors="replace").decode("utf-8", errors="replace"), flush=True)
+        # 按标准输出「实际」的编码降级（Windows 控制台常是 GBK），
+        # 原来固定用 utf-8 往返等于原样再打印一次，仍会抛同一个异常。
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(line.encode(enc, errors="replace").decode(enc, errors="replace"), flush=True)
 
 
 def masked(value):
@@ -247,6 +252,9 @@ def find_runtime():
         candidates.append(os.path.join(root, "WorkBuddy", "WorkBuddy.exe"))
         candidates.append(os.path.join(root, "Program Files (x86)", "workbuddy", "WorkBuddy.exe"))
         candidates.append(os.path.join(root, "Program Files", "WorkBuddy", "WorkBuddy.exe"))
+    # macOS：登录态文件本来就支持，运行时却只在 Windows 路径里找，会白白报「未找到客户端」
+    candidates.append("/Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy")
+    candidates.append(os.path.join(home, "Applications", "WorkBuddy.app", "Contents", "MacOS", "WorkBuddy"))
     for path in candidates:
         if os.path.isfile(path):
             return os.path.abspath(path)
@@ -569,8 +577,16 @@ def _fmt_already(status, via="今日已签过"):
     return f"{via}（{'，'.join(parts)}）" if parts else via
 
 
-def run_checkin(headers):
-    """查状态 → 未签才领。返回 (ok, 汇报 dict)。"""
+def _fmt_progress(status, via="今日未签到"):
+    parts = []
+    for label, key in (("连续 %s 天", "streak_days"), ("累计 %s 积分", "total_credits")):
+        if dig(status, key) is not None:
+            parts.append(label % dig(status, key))
+    return f"{via}（{'，'.join(parts)}）" if parts else via
+
+
+def run_checkin(headers, status_only: bool = False):
+    """查状态 → 未签才领。返回 (ok, 汇报 dict)。status_only 时不发领取请求。"""
     scode, sbody = request(CHECKIN_STATUS_URL, headers, method="POST", payload={})
     log(f"  [签到-状态] HTTP {scode} {json.dumps(masked(sbody), ensure_ascii=False)}")
     if scode == CODE_NO_NETWORK:
@@ -586,6 +602,8 @@ def run_checkin(headers):
         return True, {"result": "INACTIVE", "report": "签到活动未开启" + (f"（{name}）" if name else "")}
     if dig(status, "today_checked_in") in (True, 1):
         return True, {"result": "ALREADY", "report": _fmt_already(status)}
+    if status_only:
+        return True, {"result": "NOT_CHECKED", "report": _fmt_progress(status, "今日未签到（只读查询，未领取）")}
 
     ccode, cbody = request(DAILY_CHECKIN_URL, headers, method="POST", payload={})
     log(f"  [签到-领取] HTTP {ccode} {json.dumps(masked(cbody), ensure_ascii=False)}")
@@ -630,8 +648,8 @@ def _fmt_eta(arrive_at, server_now):
     return f"，约 {left / 3600:.1f} 小时后到家"
 
 
-def run_buddy(headers, do_depart: bool = True):
-    """先领已到家的旅行积分，再判断是否派出新一趟。"""
+def run_buddy(headers, do_depart: bool = True, status_only: bool = False):
+    """先领已到家的旅行积分，再判断是否派出新一趟。status_only 时不领也不派。"""
     notes: list[str] = []
     try:
         scode, sbody = request(TRAVEL_BASE + "/status", headers, method="GET")
@@ -646,6 +664,18 @@ def run_buddy(headers, do_depart: bool = True):
         body = unwrap(sbody)
         travel = dig(body, "state")
         daily_limit = bool(dig(body, "daily_limit_reached"))
+
+        if status_only:
+            if travel == "traveling":
+                loc = dig(body, "location", "name") or "?"
+                report = f"旅行中（{loc}{_fmt_eta(dig(body, 'arrive_at'), dig(body, 'server_now'))}）（只读查询）"
+            elif travel == "arrived":
+                report = "已到家待领（只读查询，未领取积分）"
+            elif travel == "idle":
+                report = ("空闲，今日名额已用完" if daily_limit else "空闲，可派出") + "（只读查询，未派出）"
+            else:
+                report = f"未识别的旅行状态：{travel}（只读查询）"
+            return {"result": "READONLY", "report": report}
 
         # 1) 已到家 → 先领礼物
         if travel == "arrived":
@@ -717,10 +747,13 @@ REQ_BODY = '{"req_source": 1}'
 AUTH_FAIL_CODES = (1001, 1002, 20405, 401, 403)
 ALREADY_CODES = (9004, 9095)
 RATE_CODE = 9074
+# 这些结果是「可接受」的：签到成功 / 今日已签 / 只读查询 / 未开放 / 待下一轮补签
+TRAE_OK_STATUS = ("签到成功", "已签到", "今日已签", "今日未签", "未开放", "待补签", "待确认")
 RATE_HTTP = (429, 500, 502, 503, 504)
 TIMEOUT = 30
 DEVICE_RE = re.compile(r"^\d{12,20}$")
-TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/-]+=*$")
+# Trae 的 refreshToken 形如 `xxxxxx=.123456789`，accessToken 是 eyJ 开头的 JWT
+REFRESH_SHAPE = re.compile(r"^[A-Za-z0-9._~+/=-]{16,}=\.\d{6,}$")
 BJ_TZ = timezone(timedelta(hours=8))
 
 STORAGE_KEY = "iCubeAuthInfo://icube.cloudide"
@@ -1073,6 +1106,56 @@ def _save_json(path: Path, data: dict) -> None:
         log(f"  · 写入 {path.name} 失败：{e}")
 
 
+def _config_data(strict: bool = False):
+    """读取整个 config.json（WorkBuddy 与 Trae 共用）。
+
+    strict=True 时：文件存在但解析失败返回 None，调用方据此放弃写入，
+    避免用只剩 trae 字段的内容覆盖掉 WorkBuddy 的 access_token / domain。
+    """
+    exists = _CLOUD_CONFIG_FILE.exists()
+    if not exists:
+        return {}
+    data = _load_json(_CLOUD_CONFIG_FILE)
+    if not isinstance(data, dict):
+        return None if strict else {}
+    if not data and strict:
+        # 区分「空对象」与「解析失败」：_load_json 两者都返回 {}
+        try:
+            json.loads(_CLOUD_CONFIG_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+    return data
+
+
+def _trae_cache() -> dict:
+    """Trae 续期缓存；首次运行时把旧 .trae_token_cache.json 合并进 config.json。"""
+    data = _config_data()
+    cache = data.get(TRAE_CONFIG_KEY)
+    cache = dict(cache) if isinstance(cache, dict) else {}
+    legacy = _load_json(LEGACY_CACHE_FILE)
+    migrated = False
+    if isinstance(legacy, dict):
+        for uid, rec in legacy.items():
+            if uid not in cache and isinstance(rec, dict):
+                cache[uid] = rec
+                migrated = True
+    if migrated:
+        data[TRAE_CONFIG_KEY] = cache
+        _save_json(_CLOUD_CONFIG_FILE, data)
+        log(f"  · 已将旧 {LEGACY_CACHE_FILE.name} 合并进 config.json（{len(legacy)} 条）")
+    return cache
+
+
+def _save_trae_cache(cache: dict) -> None:
+    """只更新 config.json 中的 trae 字段，保留 WorkBuddy 原有配置。"""
+    data = _config_data(strict=True)
+    if data is None:
+        log("  · config.json 当前无法解析，已放弃写入 Trae 缓存（避免覆盖 WorkBuddy 配置）")
+        return
+    data[TRAE_CONFIG_KEY] = cache
+    _save_json(_CLOUD_CONFIG_FILE, data)
+
+
 def load_state() -> dict:
     state = _load_json(STATE_FILE)
     if state.get("date") != today():
@@ -1083,12 +1166,13 @@ def load_state() -> dict:
 
 
 def apply_cache(acc: dict) -> None:
-    cache = _load_json(CACHE_FILE)
+    cache = _trae_cache()
     if not cache:
         return
-    uid = str(acc.get("uid") or "").strip()
+    uid = _account_uid(acc)
     if not uid:
         return
+    acc["uid"] = uid
     rec = cache.get(uid)
     if not isinstance(rec, dict) or not rec.get("accessToken"):
         return
@@ -1097,16 +1181,20 @@ def apply_cache(acc: dict) -> None:
         if rec.get("refreshToken"):
             acc["refreshToken"] = rec["refreshToken"]
         log(f"  · 使用缓存中续期后的 token（{mask(acc['accessToken'])}）")
+    elif rec.get("refreshToken") and not acc.get("refreshToken"):
+        # token 还能用但本机没存 refreshToken：补上，免得过期后没法续
+        acc["refreshToken"] = rec["refreshToken"]
 
 
 def save_token(acc: dict) -> None:
-    uid = str(acc.get("uid") or "").strip()
+    uid = _account_uid(acc)
     if not uid or not acc.get("accessToken"):
         return
-    cache = _load_json(CACHE_FILE)
+    acc["uid"] = uid
+    cache = _trae_cache()
     cache[uid] = {"accessToken": acc["accessToken"], "refreshToken": acc.get("refreshToken") or "",
                   "expiresAt": jwt_exp(acc["accessToken"]), "updatedAt": int(time.time())}
-    _save_json(CACHE_FILE, cache)
+    _save_trae_cache(cache)
 
 
 def jwt_exp(token: str) -> int:
@@ -1133,6 +1221,18 @@ def jwt_uid(token: str) -> str:
         return ""
 
 
+def _account_uid(acc: dict) -> str:
+    """账号 uid：优先用显式字段，缺失时从 accessToken 的 JWT 里取。
+
+    缓存（apply_cache/save_token）以 uid 为键，uid 为空会导致「读不到缓存、
+    写不进缓存」——续期后的 refreshToken 落不了盘，下次又拿旧链去续期。
+    """
+    uid = str(acc.get("uid") or "").strip()
+    if uid:
+        return uid
+    return jwt_uid(str(acc.get("accessToken") or "")).strip()
+
+
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -1149,12 +1249,37 @@ def post_json(url: str, headers: dict, body: str = REQ_BODY, timeout: int = TIME
 
 # ------------------------------------------------------------------ Token 续期
 
+# 续期失败的业务码 → 可直接照做的中文处置建议（来自开源项目的实测归纳）
+REFRESH_HINTS = {
+    "20405": "服务端要求设备证明（Device proof）：续期必须在装了 Trae 客户端的机器上跑",
+    "20101": "refreshToken 已失效或被轮换掉：重新登录 Trae 客户端后重跑一次",
+    "10101": "refreshToken 与客户端设备不匹配：设备密钥必须来自签发该 token 的同一台机器",
+    "20403": "token 与设备不匹配：这个 token 是在另一台设备上签发的",
+}
+
+
+def _refresh_hint(text: str) -> str:
+    for code, hint in REFRESH_HINTS.items():
+        if code in text:
+            return f"\n      → {code}：{hint}"
+    return ""
+
+
+def _server_error(payload) -> str:
+    """从续期响应里挖出服务端那句话（不同版本包在不同层）。"""
+    if not isinstance(payload, dict):
+        return ""
+    err = (payload.get("ResponseMetadata") or {}).get("Error") or {}
+    msg = err.get("Message") or err.get("Code") or payload.get("message") or ""
+    return str(msg).strip()
+
+
 def refresh(acc: dict) -> bool:
     refresh_token = str(acc.get("refreshToken") or "").strip()
     if not refresh_token:
         log("  · 没有 refreshToken，无法自动续期")
         return False
-    keys = acc.get("_keys") if acc.get("_local") else None
+    keys = acc.get("_keys")
     if not (keys and keys.get("privateKeyPem") and keys.get("publicKeyPem")):
         keys = None
     status, text = -1, ""
@@ -1177,24 +1302,27 @@ def refresh(acc: dict) -> bool:
             if "10101" not in text and "20403" not in text:
                 break
     else:
+        # 没有设备密钥只能走旧接口；2026-09 之后服务端基本都会回 20405，留个明确的提示
+        log("  · 没有设备密钥，尝试旧版续期接口（新版服务端通常会返回 20405）")
         payload = json.dumps({"ClientID": CLIENT_ID_OLD, "RefreshToken": refresh_token,
                               "ClientSecret": "-", "UserID": ""})
         status, text = post_json(EP_EXCHANGE_OLD, {"Content-Type": "application/json",
                                                     "Accept": "application/json", "User-Agent": UA}, payload)
     try:
-        result = json.loads(text)["Result"]
+        payload = json.loads(text)
+        result = payload.get("Result") or {}
         token, new_refresh = result.get("Token"), result.get("RefreshToken")
         if not token:
-            raise ValueError("响应里没有 Token")
+            raise ValueError(_server_error(payload) or "响应里没有 Token")
     except Exception as e:
-        log(f"  · 续期解析失败：{e} / {text[:120]}")
+        log(f"  · 续期失败：{e}（HTTP {status}）{_refresh_hint(text)}")
         return False
     acc["accessToken"] = token
     if new_refresh:
         acc["refreshToken"] = new_refresh
-    acc["uid"] = acc.get("uid") or jwt_uid(token)
+    acc["uid"] = _account_uid(acc) or jwt_uid(token)
     save_token(acc)
-    log(f"  · token 已续期并写入缓存（{mask(token)}）")
+    log(f"  · token 已续期并写入 config.json 的 trae 字段（{mask(token)}）")
     return True
 
 
@@ -1231,16 +1359,16 @@ def status_of(acc: dict):
     try:
         data = json.loads(text)
     except Exception:
-        return {"ok": None, "code": -1, "raw": text[:120]}
+        return {"ok": None, "code": -1, "http": status, "raw": text[:120]}
     if isinstance(data.get("data"), dict) and "checked_in" not in data:
         data = dict(data, **data["data"])
     code = data.get("code", -1)
     if status < 0 or status >= 400:
-        return {"ok": None, "code": code, "raw": text[:120]}
+        return {"ok": None, "code": code, "http": status, "raw": text[:120]}
     credits = data.get("credits")
     if not isinstance(credits, (int, float)) or credits <= 0:
         credits = data.get("extra_credits")
-    return {"ok": bool(data.get("checked_in", False)), "code": code,
+    return {"ok": bool(data.get("checked_in", False)), "code": code, "http": status,
             "credits": credits if isinstance(credits, (int, float)) else None,
             "enable": data.get("enable"), "raw": text[:120]}
 
@@ -1256,12 +1384,17 @@ def claim_once(acc: dict):
 
 
 def device_id_for(acc: dict, local: dict | None) -> str:
-    for value in (acc.get("deviceId"), local.get("deviceId") if local else ""):
+    """只返回真实设备号，读不到就返回空串。
+
+    服务端按 x-device-id 判定「这台设备今天签过没」，只认客户端注册过的号；
+    自己用哈希编一个 16 位数字会被直接拒成 9074（开源项目的对照实验已验证）。
+    这里宁可不发请求，也不编造一个必然失败的号码。
+    """
+    for value in (acc.get("deviceId"), local.get("deviceId") if local else "",
+                  os.getenv("TRAE_DEVICE_ID", "")):
         if valid_device_id(value):
             return str(value).strip()
-    seed = str(acc.get("uid") or acc.get("refreshToken") or "trae").strip()
-    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
-    return str(int(digest[:16], 16) % (10 ** 16)).zfill(16)
+    return ""
 
 
 def cooldown_left(key: str, state: dict) -> int:
@@ -1281,14 +1414,14 @@ def set_cooldown(key: str, state: dict, minutes: int) -> None:
 def run_one(acc: dict, local: dict | None, state: dict, force: bool = False,
             status_only: bool = False) -> dict:
     name = str(acc.get("name") or acc.get("uid") or "账号")
-    uid = str(acc.get("uid") or jwt_uid(acc.get("accessToken") or "") or name).strip()
-    key = uid or name
+    uid = _account_uid(acc) or str(acc.get("uid") or "").strip() or name
+    key = uid
     result = {"name": name, "uid": uid, "status": "失败", "detail": ""}
     apply_cache(acc)
 
     left = cooldown_left(key, state)
     if left and not force and not status_only:
-        result.update(status="待重试", detail=f"9074 冷却中，剩余 {left} 分钟")
+        result.update(status="待补签", detail=f"冷却中，剩余 {max(1, left // 60)} 分钟，下一轮自动补签")
         return result
     if not force and not status_only and key in state["done"]:
         cached = state["done"][key]
@@ -1296,19 +1429,31 @@ def run_one(acc: dict, local: dict | None, state: dict, force: bool = False,
                       detail=(cached.get("detail") or "今日已签到") + "（当日状态文件，未发请求）")
         return result
 
-    acc["deviceId"] = device_id_for(acc, local)
-    log(f"  · 账号 {name}  设备号 {acc['deviceId']}")
+    did = device_id_for(acc, local)
+    if not did:
+        result.update(status="缺少设备号",
+                      detail="未读到客户端真实设备号；自造号码会被服务端按 9074 拒绝。"
+                             "请在 Trae 客户端登录一次，或设置 TRAE_DEVICE_ID")
+        return result
+    acc["deviceId"] = did
+    log(f"  · 账号 {name}  设备号 {did}")
     if not ensure_token(acc):
-        result.update(status="凭证失效", detail="accessToken 不可用且续期失败，请重新登录 Trae")
+        hint = "" if acc.get("_keys") else "（本机 storage.json 缺失，无法带设备证明续期）"
+        result.update(status="凭证失效", detail="accessToken 不可用且续期失败，请重新登录 Trae" + hint)
         return result
 
     info = status_of(acc)
-    if info["code"] in AUTH_FAIL_CODES and acc.get("refreshToken"):
+    if (info["code"] in AUTH_FAIL_CODES or info.get("http") in (401, 403)) and acc.get("refreshToken"):
         log("  · 状态查询鉴权失败，续期后重试一次…")
         if refresh(acc):
             info = status_of(acc)
     if info["ok"] is None:
-        result.update(status="待重试", detail=f"状态查询未完成：{info['raw']}")
+        if info.get("http") in (401, 403):
+            tail = ("续期也未能成功，请重新登录 Trae" if acc.get("refreshToken")
+                    else "且没有 refreshToken 可续期，请重新登录 Trae")
+            result.update(status="鉴权失败", detail=f"token 被服务端拒绝（HTTP {info['http']}），{tail}")
+        else:
+            result.update(status="待重试", detail=f"状态查询未完成：{info['raw']}")
         return result
     if status_only:
         result.update(status="今日已签" if info["ok"] else "今日未签",
@@ -1319,7 +1464,7 @@ def run_one(acc: dict, local: dict | None, state: dict, force: bool = False,
         state["done"][key] = result | {"at": today()}
         _save_json(STATE_FILE, state)
         return result
-    if info["code"] in AUTH_FAIL_CODES:
+    if info["code"] in AUTH_FAIL_CODES or info.get("http") in (401, 403):
         result.update(status="鉴权失败", detail="token 无效且自动续期失败")
         return result
     if info.get("enable") is False:
@@ -1329,7 +1474,7 @@ def run_one(acc: dict, local: dict | None, state: dict, force: bool = False,
         return result
 
     http, code, message, points = claim_once(acc)
-    if code in AUTH_FAIL_CODES and acc.get("refreshToken") and refresh(acc):
+    if (code in AUTH_FAIL_CODES or http in (401, 403)) and acc.get("refreshToken") and refresh(acc):
         http, code, message, points = claim_once(acc)
 
     if code == 0:
@@ -1346,7 +1491,8 @@ def run_one(acc: dict, local: dict | None, state: dict, force: bool = False,
     elif code == RATE_CODE or http in RATE_HTTP:
         minutes = int(os.getenv("TRAE_COOLDOWN_MIN", "30"))
         set_cooldown(key, state, minutes)
-        result.update(status="待重试", detail=f"参与用户太多（code={code}），{minutes} 分钟后由下一轮补签")
+        reason = "9074（多为设备号未被服务端认可）" if code == RATE_CODE else f"HTTP {http}"
+        result.update(status="待补签", detail=f"{reason}，已冷却 {minutes} 分钟，下一轮自动补签")
     else:
         result.update(status="失败", detail=f"code={code}: {message}（HTTP {http}）")
 
@@ -1371,33 +1517,91 @@ def env_account() -> dict | None:
 
 
 def config_account():
-    """兼容可选 config.json；只认含 refresh_token 的 Trae 配置，忽略旧 WorkBuddy 文件。"""
-    path = HERE / "config.json"
+    """从 config.json 读取 Trae 单账号凭证；兼容旧的顶层 refresh_token 写法。"""
+    path = _CLOUD_CONFIG_FILE
     if not path.exists():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or not data.get("refresh_token"):
+        if not isinstance(data, dict):
             return None
-        return {"accessToken": str(data.get("access_token") or "").strip(),
-                "refreshToken": str(data["refresh_token"]).strip(),
-                "uid": str(data.get("uid") or "").strip(),
-                "name": str(data.get("name") or "config 账号").strip(),
-                "deviceId": str(data.get("device_id") or "").strip(), "_local": False}
+        rec = None
+        trae = data.get(TRAE_CONFIG_KEY)
+        if isinstance(trae, dict):
+            if trae.get("accessToken") or trae.get("refreshToken"):
+                rec = dict(trae)  # 单账号直接写在 trae 字段下
+            else:
+                # 旧缓存格式：按 uid 分组，单账号只取一条
+                keys = [k for k, v in trae.items()
+                        if isinstance(v, dict) and (v.get("accessToken") or v.get("refreshToken"))]
+                preferred = str(data.get("trae_uid") or "").strip()
+                if preferred in keys:
+                    key = preferred
+                elif len(keys) == 1:
+                    key = keys[0]
+                elif keys:
+                    key = max(keys, key=lambda k: int(trae[k].get("updatedAt") or 0))
+                else:
+                    key = None
+                if key:
+                    rec = dict(trae[key])
+                    rec.setdefault("uid", key)
+                    rec["name"] = rec.get("name") or data.get("trae_name") or "config 账号"
+        if rec is None and data.get("refresh_token"):
+            rec = {"accessToken": data.get("access_token") or "", "refreshToken": data["refresh_token"],
+                   "uid": data.get("uid") or "", "name": data.get("name") or "config 账号",
+                   "deviceId": data.get("device_id") or ""}
+        if rec is None:
+            return None
+        return {"accessToken": str(rec.get("accessToken") or rec.get("access_token") or "").strip(),
+                "refreshToken": str(rec.get("refreshToken") or rec.get("refresh_token") or "").strip(),
+                "uid": str(rec.get("uid") or "").strip(),
+                "name": str(rec.get("name") or "config 账号").strip(),
+                "deviceId": str(rec.get("deviceId") or rec.get("device_id") or "").strip(),
+                "_local": False}
     except Exception as e:
         log(f"[!] config.json 读取失败：{e}")
         return None
 
+
+def pick_account(local: dict | None):
+    """决定用哪份凭证，返回 (acc, 来源说明)。
+
+    本机 storage.json 优先：它是**唯一**同时带 token 与 ECDSA 设备密钥的来源，
+    丢了设备密钥，续期会被服务端以 20405 拒绝。config.json 里的 `trae` 只是
+    续期后的 token 缓存，由 apply_cache() 做「补位」，而不是抢来源。
+    """
+    env = env_account()
+    if env:
+        return env, "环境变量 Secrets"
+    if local:
+        return local, f"本机 {local['_source']}"
+    cfg = config_account()
+    if cfg:
+        return cfg, "config.json 缓存（本机无 storage.json，续期能力受限）"
+    return None, ""
+
+
+def credential_problem(acc: dict) -> str | None:
+    """一眼能看出的凭证配置错误，提前失败，不白跑一轮。"""
+    at = str(acc.get("accessToken") or "").strip()
+    rt = str(acc.get("refreshToken") or "").strip()
+    if not at and not rt:
+        return "既没有 accessToken 也没有 refreshToken"
+    if at and rt and at == rt:
+        return "accessToken 与 refreshToken 填成了同一个值，续期必然失败"
+    if rt.startswith("eyJ"):
+        return "refreshToken 看起来是 accessToken（JWT 以 eyJ 开头），两个变量可能填反了"
+    if at and not at.startswith("eyJ") and REFRESH_SHAPE.match(at):
+        return "accessToken 看起来是 refreshToken（形如 xxx=.123456），两个变量可能填反了"
+    return None
 
 
 # ---------------------------------------------------------------- 主流程
 
 def run_workbuddy(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    log("=" * 56)
-    log(f"  WorkBuddy 每日签到 + 猫猫旅行 --- {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    log(f"  模式：{'云端 (Secrets)' if is_ci() else '本地 (自动解密)'}")
-    log("=" * 56)
+    status_only = "--status" in argv
 
     if "--refresh" in argv:
         log("仅刷新 token（不执行签到）…")
@@ -1409,30 +1613,31 @@ def run_workbuddy(argv: list[str] | None = None) -> int:
         return 1
     headers = _build_headers(creds)
 
-    log("步骤 2/3: 签到领积分...")
-    checkin_ok, checkin = run_checkin(headers)
+    log("步骤 2/3: 签到领积分" + ("（只读查询，不领取）..." if status_only else "..."))
+    checkin_ok, checkin = run_checkin(headers, status_only=status_only)
     if not checkin_ok and checkin.get("result") == "AUTH" and not is_ci():
         log("   · 认证失效，自动从本机登录态刷新 token 并重试一次…")
         fresh = refresh_token_from_local()
         if fresh and fresh != creds.get("access_token"):
             creds["access_token"] = fresh
             headers = _build_headers(creds)
-            checkin_ok, checkin = run_checkin(headers)
+            checkin_ok, checkin = run_checkin(headers, status_only=status_only)
         else:
             log("   · 本机登录态中的凭证与当前相同，需重新登录一次 WorkBuddy 以续期")
     log(f"  → {checkin['report']}")
 
-    log("步骤 3/3: 猫猫旅行...")
+    log("步骤 3/3: 猫猫旅行" + ("（只读查询，不领取不派出）..." if status_only else "..."))
     do_depart = (os.environ.get("WORKBUDDY_NO_DEPART", "").strip() not in ("1", "true", "yes")
                  and "--no-depart" not in argv)
     try:
-        buddy = run_buddy(headers, do_depart=do_depart)
+        buddy = run_buddy(headers, do_depart=do_depart, status_only=status_only)
     except Exception as e:
         buddy = {"result": "ERROR", "report": f"猫猫模块异常（{type(e).__name__}: {e}）"}
     log(f"  → {buddy.get('report', '')}")
 
     log("-" * 56)
-    log(f"结论：{'签到成功' if checkin_ok else '运行失败'} ｜ 猫猫：{buddy.get('result')}")
+    verdict = ("只读查询完成" if status_only else "签到成功") if checkin_ok else "运行失败"
+    log(f"结论：{verdict} ｜ 猫猫：{buddy.get('result')}")
     log(f"      签到：{checkin['report']}")
     log(f"      猫猫：{buddy.get('report', '')}")
     log("-" * 56)
@@ -1450,23 +1655,20 @@ def run_trae(argv=None) -> int:
     log("=" * 58)
 
     local = local_account()
-    acc = env_account()
-    if acc:
-        log("  凭证来源：环境变量 Secrets")
-    else:
-        acc = config_account()
-        if acc:
-            log("  凭证来源：config.json")
-        else:
-            acc = local
-            if acc:
-                log(f"  凭证来源：本机 {acc['_source']}")
-            else:
-                if is_ci():
-                    log("[x] 云端未配置 Trae Secrets（必选），Trae 签到无法执行：运行失败")
-                    return 1
-                log("[x] 未找到任何可用凭证。请先在 Trae 客户端登录一次，或设置 TRAE_REFRESH_TOKEN。")
-                return 1
+    acc, source = pick_account(local)
+    if not acc:
+        if is_ci():
+            log("[x] 云端未配置 Trae Secrets（必选），Trae 签到无法执行：运行失败")
+            return 1
+        log("[x] 未找到任何可用凭证。请先在 Trae 客户端登录一次，或设置 TRAE_REFRESH_TOKEN。")
+        return 1
+    log(f"  凭证来源：{source}")
+
+    problem = credential_problem(acc)
+    if problem:
+        log(f"[x] 凭证无效：{problem}")
+        log("    → 重新登录 Trae 客户端后重跑，或改正对应的 Secret 后再试")
+        return 1
 
     state = load_state()
     try:
@@ -1474,20 +1676,47 @@ def run_trae(argv=None) -> int:
     except Exception as e:
         result = {"name": str(acc.get("name") or "账号"), "status": "异常",
                   "detail": f"{type(e).__name__}: {e}"}
+    if not status_only and not force:
+        # 即使本轮没签成功也落一份当日状态骨架：CI 用 actions/cache 缓存这个文件，
+        # 文件不存在会让缓存保存这一步告警。
+        _save_json(STATE_FILE, state)
     log("-" * 58)
     log(f"  [{result['status']}] {result['name']}：{result['detail']}")
     log("-" * 58)
-    ok = result["status"] in ("签到成功", "已签到", "今日已签", "今日未签", "未开放")
+    # 「待补签 / 待确认」是设计内的降级路径（交给下一轮 cron），不算运行失败
+    ok = result["status"] in TRAE_OK_STATUS
+    if result["status"] in ("待补签", "待确认"):
+        log("  （本轮记为可接受：下一轮 cron 会自动补签，不占运行失败名额）")
     return 0 if ok else 1
 
+
+USAGE = """用法: python checkin.py [选项]
+
+不带参数     WorkBuddy 签到 + 猫猫旅行，然后 Trae 签到（两条线互不影响）
+--status     只读查询：WorkBuddy 状态 + 猫猫状态 + Trae 状态，不领取、不派出、不签到
+--refresh    只刷新 WorkBuddy token 并写回 config.json，不执行签到
+--no-depart  WorkBuddy 只签到，本次不派猫猫（等同环境变量 WORKBUDDY_NO_DEPART=1）
+--force      Trae 忽略当日状态文件，强制重新查一次状态
+-h, --help   显示本帮助
+
+环境变量：WORKBUDDY_ACCESS_TOKEN / WORKBUDDY_UID / WORKBUDDY_DOMAIN /
+         TRAE_ACCESS_TOKEN / TRAE_REFRESH_TOKEN / TRAE_UID / TRAE_DEVICE_ID /
+         TRAE_STORAGE_PATH / TRAE_COOLDOWN_MIN
+"""
 
 
 def main(argv=None) -> int:
     """一条命令跑完 WorkBuddy 签到/猫猫旅行 + Trae 签到；任一模块异常不影响另一模块。"""
     argv = list(sys.argv[1:] if argv is None else argv)
+    if "-h" in argv or "--help" in argv:
+        print(USAGE, end="")
+        return 0
+
+    status_only = "--status" in argv
     log("=" * 56)
     log(f"  WorkBuddy + Trae 每日签到 --- {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    log(f"  模式：{'云端 (Secrets)' if is_ci() else '本地 (自动解密)'}")
+    log(f"  模式：{'云端 (Secrets)' if is_ci() else '本地 (自动解密)'}"
+        + ("   动作：只读查询" if status_only else ""))
     log("=" * 56)
 
     if "--refresh" in argv:
@@ -1506,9 +1735,10 @@ def main(argv=None) -> int:
     except Exception as e:
         log(f"[!] Trae 模块异常：{type(e).__name__}: {e}")
 
+    done = "查询完成" if status_only else "成功"
     log("-" * 56)
-    log(f"总结论：WorkBuddy {'成功' if wb_ok else '运行失败'} ｜ "
-        f"Trae {'成功' if tr_ok else '运行失败'}")
+    log(f"总结论：WorkBuddy {done if wb_ok else '运行失败'} ｜ "
+        f"Trae {done if tr_ok else '运行失败'}")
     log("-" * 56)
     return 0 if wb_ok and tr_ok else 1
 

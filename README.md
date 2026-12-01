@@ -1,44 +1,229 @@
-# WorkBuddy + Trae 每日自动签到（含派猫猫旅行）
+# WorkBuddy + Trae 每日自动签到
 
-Python 标准库单文件脚本 + GitHub Actions 定时任务：**一条命令**同时完成 WorkBuddy 签到领积分、派猫猫旅行，以及 Trae 签到领积分。零第三方依赖，无需提前打开任何客户端，Token 只存本地文件和 GitHub Secrets。
+单文件 Python 脚本 + GitHub Actions 定时任务：**一条命令**同时完成 WorkBuddy 签到领积分、派猫猫旅行，以及 Trae 签到领积分。
 
-## 功能
+零第三方依赖，不需要提前打开任何客户端，Token 只存在本机文件和 GitHub Secrets 里。
 
-**WorkBuddy（原有功能，完整保留）**
+## 它做什么
 
-- **签到**：查状态 → 未签才领，已签不重复领取
-- **猫猫旅行**：先领已到家的旅行礼物积分，再派出新一趟；旅行中/名额用完则不派
-- **幂等**：一天可安全运行多次，不会重复领或重复派
-- **失败隔离**：猫猫模块任何异常都不影响签到结论（整体成败只看签到）
-- **Token 自动解密**：本地登录态是加密信封也能自动解出明文，**无需提前打开 WorkBuddy**
-- **日志脱敏**：长字符串 token 只保留首尾；写操作带有限重试
+| 产品 | 动作 | 说明 |
+| --- | --- | --- |
+| WorkBuddy | 签到领积分 | 先查状态，未签才领，已签不重复领 |
+| WorkBuddy | 猫猫旅行 | 先领已到家的旅行礼物，再视名额派出新一趟；旅行中或名额用完则不派 |
+| Trae | 签到领积分 | 查状态 → 未签才领 → 同设备号回查确认到账 |
+
+两条产品线**完全隔离**：任一模块抛异常都不影响另一模块的结论，最后分别汇报。
+
+## 快速开始
+
+要求：Python 3.9+，Windows 或 macOS，且**至少登录过一次** WorkBuddy / Trae 客户端（脚本读的是登录态文件）。
+
+```bash
+python checkin.py
+```
+
+不需要提前打开任何窗口。脚本会自己找到登录态，本地解密后签到。
+
+正常情况最后会打印：
+
+```
+总结论：WorkBuddy 成功 ｜ Trae 成功
+```
+
+WorkBuddy 首次运行可能等 10~80 秒，因为要用客户端自带的运行时在后台解一次加密信封（见「工作原理」）。
+
+## 命令行参数
+
+| 用法 | 说明 |
+| --- | --- |
+| `python checkin.py` | 完整跑一遍：WorkBuddy 签到 + 猫猫旅行，然后 Trae 签到 |
+| `python checkin.py --status` | **全链路只读**：三个模块都只查状态，不领取、不派出、不签到 |
+| `python checkin.py --refresh` | 只刷新 WorkBuddy Token 并写回 `config.json`，不签到 |
+| `python checkin.py --no-depart` | WorkBuddy 只签到，本次不派猫猫（等同 `WORKBUDDY_NO_DEPART=1`） |
+| `python checkin.py --force` | Trae 忽略当日状态文件，强制重新查一次 |
+| `python checkin.py -h` | 打印帮助，不触发任何请求 |
+
+`--status` 是真正的只读：实测请求序列从正常模式的 9 个降到 3 个，且不写任何文件。
+
+## 部署到 GitHub Actions
+
+### 1. 建仓库
+
+新建 **Private** 仓库，不要勾选 Add a README file（会和本地冲突）。
+
+### 2. 配置 Secrets
+
+Settings → Secrets and variables → Actions → **New repository secret**。
+
+**WorkBuddy**
+
+| Secret 名称 | 必填 | 说明 |
+| --- | --- | --- |
+| `WORKBUDDY_ACCESS_TOKEN` | **是** | 明文 JWT。本地跑一次 `python checkin.py --refresh`，从 `config.json` 的 `access_token` 取 |
+| `WORKBUDDY_UID` | 建议 | 本地 auth 文件里的 `account.uid`，作为 `X-User-Id` 请求头 |
+| `WORKBUDDY_DOMAIN` | 建议 | 填 `www.workbuddy.cn`。不填则用默认值 `www.codebuddy.cn` |
+| `WORKBUDDY_ACCOUNT_NAME` | 否 | 昵称，只出现在日志里 |
+| `WORKBUDDY_ENTERPRISE_ID` | 否 | 企业账号才需要 |
 
 **Trae**
 
-- **离线读登录态**：直接解密 `storage.json` 里的凭据、设备号与设备密钥，**无需提前打开 Trae**
-- **自动签到**：状态查询 → 未签才领取 → 同设备号回查确认到账
-- **自动续期（本地）**：`accessToken` 过期时用 `refreshToken` 换新，带 ECDSA P-256 设备证明；轮换后的 token 写入 `config.json` 的 `trae` 字段（与 WorkBuddy 共用一个文件）
-- **不编造设备号**：服务端按 `x-device-id` 认设备，自造的 16 位数字必被拒成 9074；读不到真实设备号时直接报错，不发注定失败的请求
-- **抗 9074**：命中后按账号冷却，交给下一轮 cron 补签，本轮记为「待补签」而不是运行失败
-- **启动即校验凭证**：`accessToken` 与 `refreshToken` 填反、或填成同一个值，开局就报错，不白跑一轮
-- **幂等**：当天成功结果写入状态文件，重复运行零请求
+| Secret 名称 | 必填 | 说明 |
+| --- | --- | --- |
+| `TRAE_ACCESS_TOKEN` | **是** | 签到用。过期后手动更新（云端不自动续期，原因见下） |
+| `TRAE_DEVICE_ID` | **是** | 客户端真实设备号，16 位数字。服务端靠它判定「这台设备今天签过没」，缺失会直接失败、一个请求都不发 |
+| `TRAE_UID` | 否 | 用户 ID。不填会从 `TRAE_ACCESS_TOKEN` 的 JWT 里解析 |
 
-两个模块彼此隔离：任一模块异常都不影响另一模块的结果。
+**怎么取 `TRAE_DEVICE_ID`**（二选一）：
+
+1. 本机跑一次 `python checkin.py`，日志里 `· 账号 xxx  设备号 2830618473282580` 那行就是；
+2. 打开 `%APPDATA%\Trae CN\User\globalStorage\storage.json`，找形如 `iCubeAuthInfo://icube-dc:<数字>` 的键名，冒号后面那串数字就是。
+
+它必须是客户端注册过的真号。自己编一个 16 位数字会被服务端拒成 `9074 当前参与用户太多`——那个报错看起来像限流，其实是设备号不被认可，所以脚本宁可不发请求也不编造。
+
+设备号与机器绑定，换电脑登录 Trae 后会变，届时 Secret 要跟着更新。
+
+### 3. 可选：设备头变量
+
+Settings → Secrets and variables → Actions → **Variables**（注意是 Variables，不是 Secrets）：
+
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `TRAE_DEVICE_TYPE` | `Windows` | `x-device-type` 请求头 |
+| `TRAE_OS_VERSION` | `10.0.19045` | `x-os-version` 请求头 |
+
+云端 runner 是 Linux，但设备号是在 Windows 客户端注册的，两边不一致时服务端可能不认这台设备，所以 CI 下默认按 Windows 客户端填写。如果想完全贴合本机，把这两个变量设成本机的真实值即可（取值可用 `python -c "import platform;print(platform.system(), platform.version())"`）。
+
+### 4. 推送
+
+```bash
+git init
+git add .gitignore README.md checkin.py config.example.json .github/workflows/checkin.yml
+git commit -m "init: WorkBuddy + Trae 每日签到"
+git branch -M main
+git remote add origin https://github.com/你的用户名/你的仓库名.git
+git push -u origin main
+```
+
+推送密码用 Classic PAT（勾选 `repo` + `workflow`），不是 GitHub 登录密码。**不要**提交 `config.json`。
+
+### 5. 验收
+
+Actions 页面选中 **WorkBuddy + Trae Daily Checkin** → **Run workflow**。看到 `总结论：WorkBuddy 成功 ｜ Trae 成功` 即为通过。
+
+### 定时与并发
+
+设了北京时间 09:17 / 12:43 / 20:29 三个错峰时段。GitHub 的定时是 best-effort，整点和高峰期可能延迟甚至跳过，所以需要多点备份；脚本本身幂等，多跑几次没有副作用。改时间按「北京时间 − 8 = UTC」换算，用零碎分钟，别用整点。
+
+工作流额外做了三件事：
+
+- **`concurrency` 串行化**：三个 cron 或手动触发撞在一起时排队执行，不会并发重复领取、重复派猫猫；
+- **`actions/cache` 传递当日状态**：key 用北京时间的日期，同一天只落一条缓存，后两轮命中后直接零请求返回（状态文件不入库，日期变了脚本自动重置）；
+- **`timeout-minutes: 10`**：留足重试余量，避免网络抖动时被过短超时砍掉。
+
+## 工作原理
+
+### WorkBuddy：加密信封与后台解密
+
+新版客户端的 `workbuddy-desktop.info` 里，`auth.accessToken` 是一个加密信封：
+
+```json
+{"$wbEncrypted": 1, "envelope": "..."}
+```
+
+直接复制这段去请求会得到 401。真正的密钥只存在于客户端进程的内置存储里，所以脚本用 `ELECTRON_RUN_AS_NODE=1` 启动客户端自带的运行时，在无窗口的子进程里完成 AES-256-GCM 解密，明文通过 stdin/stdout 走管道，**不落盘、不出现在命令行参数里**。这也是首次运行要等几十秒的原因——拉起运行时本身就要时间。
+
+### Trae：storage.json 与设备号
+
+本机的 `storage.json` 里有两个关键条目：
+
+- `iCubeAuthInfo://icube.cloudide`——登录凭据信封，`74 63 05 10 00 00` 开头，AES-128-CBC 加密，密钥由 SHA-512 摘要派生，纯 Python 实现，不调用客户端；
+- `iCubeAuthInfo://icube-dc:<数字>`——设备号与 ECDSA P-256 设备密钥对。续期时要用私钥对「方法 + 路径 + ClientID + refreshToken + 时间戳 + nonce」做签名，服务端据此确认请求来自当初登录的那台设备。
+
+续期走 `v3/oauth/ExchangeToken`；没有设备密钥时降级到旧端点，2026-09 之后服务端基本都会回 `20405`，所以这条路径只会出现在错误提示里，不是可用方案。
+
+### 幂等与状态文件
+
+WorkBuddy 侧靠服务端状态判定（已签就不再领）。Trae 侧额外把当天结果写进 `.trae_checkin_state.json`：
+
+```json
+{"date": "2026-12-01", "done": {"<uid>": {"status": "已签到"}}, "cooldown": {"<uid>": "2026-12-01 22:02"}}
+```
+
+当天已成功就零请求返回；命中限流则记冷却，交给下一轮 cron 补签。跨天自动重置。
+
+## 凭证优先级
+
+**WorkBuddy**
+
+- 本地：`config.json` → 环境变量 → 本机登录态自动解密
+- 云端：只用环境变量 Secrets，不读本地文件、不启动客户端
+
+**Trae**
+
+1. 环境变量 `TRAE_ACCESS_TOKEN` / `TRAE_REFRESH_TOKEN`（云端只用这个）
+2. 本机 `storage.json` 自动解密
+3. `config.json` 里 `trae` 字段的续期缓存（仅当本机没有 `storage.json` 时兜底）
+
+第 2 条必须排在第 3 条前面。`storage.json` 是**唯一**同时带 token 和 ECDSA 设备私钥的来源，而 `config.json` 只缓存 token。缓存排在前面就会变成「有 token、没密钥」，续期被服务端以 `20405 Device proof required` 拒绝。
+
+`config.json` 的 `trae` 只是补位：本机 token 过期时 `apply_cache()` 会用缓存里更新的那对覆盖过去，设备密钥仍然来自 `storage.json`。
+
+**云端为什么不自动续期**：`refreshToken` 是轮换链，续期后旧链作废、新链只存在于 runner 上。缓存没写成就把链断死在半路，比「手动更新一次 Secret」难恢复得多。所以云端只认 `access_token`，过期手动换。
+
+## 环境变量总表
+
+除了上面两张 Secrets 表，脚本还认这些（本地运行或自行注入时可用）：
+
+| 变量 | 作用 |
+| --- | --- |
+| `WORKBUDDY_ENDPOINT` | 覆盖 API 域名，默认 `https://www.codebuddy.cn` |
+| `WORKBUDDY_AUTH_FILE` | 指定登录态文件路径 |
+| `WORKBUDDY_EXE` | 指定客户端可执行文件（自动找不到时用） |
+| `WORKBUDDY_NO_DEPART` | 设为 `1` 则不派猫猫 |
+| `TRAE_STORAGE_PATH` | 指定 `storage.json` 路径 |
+| `TRAE_COOLDOWN_MIN` | 限流冷却分钟数，默认 `30` |
+| `TRAE_DEVICE_TYPE` / `TRAE_OS_VERSION` | 覆盖设备头 |
+| `TRAE_DEVICE_NAME` / `_MODEL` / `_BRAND` | 覆盖续期时上报的设备信息 |
+
+## 排错
+
+| 日志里的现象 | 含义 | 怎么处理 |
+| --- | --- | --- |
+| `[缺少设备号]` | 没读到真实设备号，脚本主动不发请求 | 按上文取 `TRAE_DEVICE_ID` 填进 Secret |
+| `[待补签] code=9074` | 设备号未被服务端认可，**多数不是真的限流** | 核对设备号是否本机的；仍不行就检查 `TRAE_DEVICE_TYPE` / `TRAE_OS_VERSION` 是否与注册设备一致 |
+| `20405` | 续期缺设备证明 | 续期只能在装着客户端的机器上做 |
+| `20101` | `refreshToken` 失效或被轮换掉了 | 重新登录 Trae 客户端 |
+| `10101` / `20403` | token 与设备不匹配 | 同上，多半是在别的设备上签发的 token |
+| `[鉴权失败] HTTP 401` | `accessToken` 过期且没有 `refreshToken` 可续 | 更新 `TRAE_ACCESS_TOKEN` Secret |
+| `[凭证无效] 两个变量可能填反了` | `accessToken` 与 `refreshToken` 填反或填了同一个值 | 按提示纠正，别把 JWT 填进 `refreshToken` |
+| WorkBuddy `认证被拒（HTTP 401）` | WorkBuddy Token 过期（约 28 天） | 本地跑 `--refresh`，再更新 Secret |
+| `未找到 WorkBuddy 客户端安装位置` | 客户端装在非常规路径 | 设 `WORKBUDDY_EXE` |
+| 定时任务突然不跑了 | 仓库连续 60 天无提交，GitHub 会自动禁用 schedule | 手动点一次 Run workflow 恢复 |
+
+关于退出码：`0` 表示完成，包含「待补签」「待确认」这类**设计内的降级**——它们由下一轮 cron 自动补上，不算失败。`1` 才代表真的没跑成（凭证错、缺设备号、网络全断）。
+
+## 安全提醒
+
+- `config.json`、`.trae_checkin_state.json` 已在 `.gitignore` 里，**永远不要提交**。Token 只放本机和 GitHub Secrets。
+- `access_token` / `refreshToken` 等同于完整登录态，不要发到群聊、论坛或博客。
+- Trae 的 `refreshToken` 是轮换链：不要在多处同时签到，否则会互相把对方的 token 顶掉。
+- 两个模块都是非官方工具，仅用于个人自有账号。接口和加密格式可能随客户端版本变化，升级客户端后如报解密失败，先更新脚本。
+- 请控制在每天一次，不要用于批量刷取。
 
 ## 文件结构
 
 ```
-workbuddy-checkin/
-├── checkin.py                     # 唯一脚本：两套解密 + 签到 + 猫猫旅行
-├── config.json                    # WorkBuddy 配置 + Trae 续期 token 缓存（含 Token，禁止提交）
-├── config.example.json            # 配置模板
-├── .trae_checkin_state.json       # Trae 当日签到结果 / 冷却（自动生成）
+.
+├── checkin.py                      # 唯一脚本：两套解密 + 签到 + 猫猫旅行
+├── config.example.json             # 配置模板
+├── config.json                     # 实际配置（含 Token，自动生成，禁止提交）
+├── .trae_checkin_state.json        # Trae 当日结果 / 冷却（自动生成，禁止提交）
 ├── .gitignore
 ├── README.md
-└── .github/workflows/checkin.yml   # GitHub Actions 工作流（3 个错峰时段）
+└── .github/workflows/checkin.yml   # GitHub Actions（3 个错峰时段）
 ```
 
-`config.json` 的 `trae` 字段保存 Trae 续期后的 token，结构如下（uid 为键，单账号通常只有一条）：
+`config.json` 除了 WorkBuddy 的配置，还会存 Trae 续期后的 token，以 uid 为键：
 
 ```json
 {
@@ -47,8 +232,8 @@ workbuddy-checkin/
   "uid": "WorkBuddy uid",
   "domain": "www.workbuddy.cn",
   "trae": {
-    "Trae uid": {
-      "accessToken": "续期后的 Trae token",
+    "<Trae uid>": {
+      "accessToken": "续期后的 token",
       "refreshToken": "续期后的 refreshToken",
       "expiresAt": 0,
       "updatedAt": 0
@@ -57,126 +242,12 @@ workbuddy-checkin/
 }
 ```
 
-首次运行会把旧 `.trae_token_cache.json` 的内容合并进来，之后只读写 `config.json`。
-
-## 本地使用
-
-**只需一条命令**，不需要提前打开 WorkBuddy 或 Trae：
-
-```bash
-python checkin.py
-```
-
-脚本会自动完成：
-
-1. **WorkBuddy**：读取 `config.json` → 若没有或失效则从本机登录态后台解密出明文 Token（以无窗口子进程调用客户端自带运行时，不打开应用窗口，首次约 10~80 秒）→ 签到 → 猫猫旅行。看到 `结论：签到成功 ｜ 猫猫：DEPARTED` 或 `IN_TRIP` 即为正常。
-2. **Trae**：定位 `storage.json` → 离线解出 token / 设备号 → 状态查询 → 未签则领取并回查 → 记录当天状态。看到 `[已签到]` 或 `[签到成功]` 即为正常。
-
-最后一行 `总结论：WorkBuddy 成功 ｜ Trae 成功` 表示两条线都完成。
-
-可选参数：
-
-| 用法 | 说明 |
-| --- | --- |
-| `python checkin.py --refresh` | 只刷新 **WorkBuddy** Token 写回 `config.json`，不执行签到 |
-| `python checkin.py --no-depart` | WorkBuddy 本次只签到，不派猫猫 |
-| 设 `WORKBUDDY_NO_DEPART=1` | 同上，用环境变量控制 |
-| `python checkin.py --status` | **全链路只读**：WorkBuddy 查状态 + 猫猫查状态 + Trae 查状态，不领取、不派出、不签到 |
-| `python checkin.py --force` | Trae 忽略当天状态文件，强制重新查状态 |
-| `python checkin.py -h` | 显示帮助，不触发任何签到 |
-
-**关于 WorkBuddy Token**：新版 WorkBuddy 的 `workbuddy-desktop.info` 里 `auth.accessToken` 是加密信封（`{"$wbEncrypted":1,"envelope":"..."}`），直接复制会得到 401。脚本调用客户端自身运行时在后台解密，密钥不落盘。Token 过期（约 28 天）后会自动重新解密；也可手动 `--refresh`。
-
-WorkBuddy 凭证读取优先级：
-
-- **本地**：`config.json` → 环境变量 → 本机登录态自动解密
-- **云端（CI）**：仅环境变量 Secrets（不读本地文件、不启动客户端）
-
-**关于 Trae 凭证**：默认从本机 `storage.json`（`%APPDATA%\Trae CN\User\globalStorage\storage.json`，也支持 `TRAE SOLO CN` / `TRAE SOLO` / `Trae` 等目录，可用 `TRAE_STORAGE_PATH` 指定）离线解密 `iCubeAuthInfo://icube.cloudide` 信封，纯 Python 实现 AES-128-CBC，不调用客户端运行时。签到接口按设备号判定当日是否已签，脚本从 `iCubeAuthInfo://icube-dc:<数字>` 读取客户端真实设备号；续期所需的 ECDSA 设备私钥/公钥同样从该文件解出。
-
-Trae 凭证读取优先级：
-
-1. 环境变量 `TRAE_ACCESS_TOKEN` / `TRAE_REFRESH_TOKEN`（云端只用这个）
-2. 本机 `storage.json` 自动解密（日常唯一需要的方式，也是**唯一带设备密钥**的来源）
-3. `config.json` 里 `trae` 字段的续期缓存（仅当本机没有 `storage.json` 时兜底）
-
-第 2 条必须排在第 3 条前面：续期要用 `storage.json` 里的 ECDSA 设备私钥签名，而 `config.json` 只缓存 token。缓存排在前面会变成「有 token、没密钥」，续期被服务端以 `20405 Device proof required` 拒绝。
-
-也就是说，`config.json` 里的 `trae` 只是 token 补位：本机 token 过期时，`apply_cache()` 会用缓存里更新的那对 token 覆盖过去，设备密钥仍然来自 `storage.json`。
-
-本地可用 `refreshToken` 自动续期；云端只填 `accessToken`，过期后需手动更新 Secret。设备号在本地会自动从 `storage.json` 读取，云端没有本地文件、必须显式设置 `TRAE_DEVICE_ID`，两种情况下都**不会**再哈希生成假号。
-
-## 部署到 GitHub Actions
-
-1. 新建 **Private** 仓库 `workbuddy-checkin`，不要勾选 Add a README file。
-2. Settings → Secrets and variables → Actions → **New repository secret** 添加：
-
-**WorkBuddy Secrets**
-
-| Secret 名称 | 必填 | 说明 |
-| --- | --- | --- |
-| `WORKBUDDY_ACCESS_TOKEN` | 是 | 本地运行 `python checkin.py --refresh` 后，从 `config.json` 取出的明文 JWT |
-| `WORKBUDDY_UID` | 建议 | auth 文件里的 `account.uid`，作为 `X-User-Id` 请求头 |
-| `WORKBUDDY_DOMAIN` | 建议 | 填 `www.workbuddy.cn`（与本地 config 一致；不填会用默认值 `www.codebuddy.cn`） |
-| `WORKBUDDY_ACCOUNT_NAME` | 否 | 昵称，仅用于日志 |
-| `WORKBUDDY_ENTERPRISE_ID` | 否 | 企业账号才需要 |
-
-**Trae Secrets（必选，未配置则 Trae 签到无法执行，运行失败）**
-
-| Secret 名称 | 必填 | 说明 |
-| --- | --- | --- |
-| `TRAE_ACCESS_TOKEN` | **是** | 签到用；过期后手动更新这个 Secret |
-| `TRAE_DEVICE_ID` | **是** | 客户端真实设备号（16 位数字）。服务端按它判定「这台设备今天签过没」，缺失则直接失败，一个请求都不发 |
-| `TRAE_UID` | 否 | 用户 ID；不填会从 `TRAE_ACCESS_TOKEN` 的 JWT 里解析 |
-
-`TRAE_DEVICE_ID` 必须是客户端注册过的真号：自造 16 位数字会被服务端拒成 `9074 当前参与用户太多`，那个报错看起来像限流，实际是设备号不对——所以脚本宁可不发请求，也不再哈希编造一个。
-
-取设备号的两个办法：
-
-1. 本机跑一次 `python checkin.py`，日志里 `· 账号 xxx  设备号 2830618473282580` 那行就是；
-2. 直接看 `%APPDATA%\Trae CN\User\globalStorage\storage.json` 里 `iCubeAuthInfo://icube-dc:<数字>` 这个键名中的数字。
-
-设备号与机器绑定，换电脑登录 Trae 后会变，届时 Secret 也要跟着更新。
-
-未填 `TRAE_ACCESS_TOKEN` 或 `TRAE_DEVICE_ID` 时，Actions 会直接运行失败，不再跳过 Trae。
-
-3. 推送代码（**不要** push `config.json`）：
-
-```bash
-git init
-git add .gitignore README.md checkin.py config.example.json .github/workflows/checkin.yml
-git commit -m "init: WorkBuddy + Trae 每日签到"
-git branch -M main
-git remote add origin https://github.com/你的用户名/workbuddy-checkin.git
-git push -u origin main
-```
-
-推送时密码用 Classic PAT（需勾选 `repo` + `workflow`），不是 GitHub 登录密码。
-
-4. Actions 页面选中 **WorkBuddy + Trae Daily Checkin**，点 **Run workflow** 手动验收一次。
-
-**定时策略**：设了北京时间 09:17 / 12:43 / 20:29 三个错峰时段。GitHub 定时是 best-effort，整点与高峰期可能延迟或跳过，多点备份 + 脚本幂等可以兜底。改时间按「北京时间 − 8 = UTC」换算，用零碎分钟。
-
-工作流还做了两件事：
-
-- `concurrency` 串行化：三个 cron 或手动触发撞在一起时排队执行，不会并发重复签到 / 重复派猫猫；
-- `actions/cache` 保存 `.trae_checkin_state.json`：当日结果在三轮 cron 之间传递，命中后直接零请求返回（文件不入库，日期变了自动重置）。
-
-云端 Trae 只用 `TRAE_ACCESS_TOKEN`，**刻意不做自动续期**：`refreshToken` 是轮换链，云端续期后新链只存在于 runner 上，缓存没写成就会把链接断掉，反而更难恢复。过期后手动更新这个 Secret 即可。
-
-## 安全提醒
-
-- `config.json`、`.trae_checkin_state.json` 已在 `.gitignore` 中，**永远不要提交**；Token 只放本地和 GitHub Secrets。旧的 `.trae_token_cache.json` 会在首次运行时自动合并进 `config.json`，合并后可自行删除。
-- `access_token` / `refreshToken` 等同于完整登录态，不要发到群聊、论坛或博客。
-- 本地 Trae 的 `refreshToken` 是轮换链：不要同时在多个地方用同一账号签到，否则会互相把对方的 token 顶掉。
-- 仓库连续 60 天无提交活动，GitHub 会自动禁用定时任务，每隔一两个月手动 Run workflow 一次。
-- 请控制频率为每天一次，不要用于批量刷取。
-- 两个签到模块均为非官方工具，仅用于个人自有账号；接口和加密格式可能随客户端版本变化。
+首次运行会把旧的 `.trae_token_cache.json` 合并进来，之后只读写 `config.json`，旧文件可以删掉。
 
 ## 参考
 
 - FXmonkey/workbuddy_auto_checkin —— 猫猫旅行接口与状态机、客户端自解密方案
 - L0NE-6/WorkBuddy-Daily —— 多功能签到与定时任务经验
-- L0NE-6/Trae-AutoCheckin —— Trae 签到接口、storage.json 解密与设备证明方案；续期错误码 `20405 / 20101 / 10101 / 20403` 的归纳（本脚本的中文提示来自这里）
-- wallechfox/Trae-Checkin —— 9074 的对照实验：同账号同时刻只改 `x-device-id`，自造号返回 9074、客户端真实号通过。结论是「9074 多数不是限流，而是设备号未被服务端认下」
+- L0NE-6/Trae-AutoCheckin —— Trae 签到接口、storage.json 解密与设备证明；`20405 / 20101 / 10101 / 20403` 错误码的归纳（本脚本的中文提示来自这里）
+- wallechfox/Trae-Checkin —— 9074 的对照实验：同账号、同一时刻只改 `x-device-id`，自造号返回 9074、客户端真实号通过。结论是「9074 多数不是限流，而是设备号未被服务端认下」
 - NextAgentX/qoder-trae-workbuddy-switch —— Trae 设备头与签到预检实践

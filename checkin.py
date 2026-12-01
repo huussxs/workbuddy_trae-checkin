@@ -1350,6 +1350,22 @@ def ensure_token(acc: dict) -> bool:
 
 # ------------------------------------------------------------------ 签到
 
+def device_identity() -> tuple[str, str]:
+    """设备类型与系统版本，用于 x-device-type / x-os-version 请求头。
+
+    默认跟随当前平台。但云端 runner 是 Linux，而设备号来自 Windows 客户端，
+    「Windows 注册的号 + Linux 系统头」在服务端看是自相矛盾的，可能因此不认这台
+    设备（表现仍是 9074），所以 CI 下默认按 Windows 客户端填写。两种环境都可以
+    用 TRAE_DEVICE_TYPE / TRAE_OS_VERSION 覆盖成真实值。
+    """
+    dtype = os.getenv("TRAE_DEVICE_TYPE", "").strip()
+    osver = os.getenv("TRAE_OS_VERSION", "").strip()
+    if is_ci():
+        return dtype or "Windows", osver or "10.0.19045"
+    return (dtype or platform.system() or "Windows",
+            osver or platform.version() or "10.0.19045")
+
+
 def headers_for(acc: dict) -> dict:
     headers = {
         "Authorization": "Cloud-IDE-JWT " + acc["accessToken"],
@@ -1361,8 +1377,9 @@ def headers_for(acc: dict) -> dict:
     did = str(acc.get("deviceId") or "").strip()
     if did:
         headers["x-device-id"] = did          # 只能发小写这一个头
-    headers["x-device-type"] = platform.system() or "Windows"
-    headers["x-os-version"] = platform.version() or "10.0.19045"
+    dtype, osver = device_identity()
+    headers["x-device-type"] = dtype
+    headers["x-os-version"] = osver
     headers["x-app-version"] = IDE_VERSION
     return headers
 

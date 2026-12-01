@@ -27,11 +27,17 @@ jobs:
 
       # 当日状态文件不入库，用 cache 在三轮 cron 之间传递：
       # 早班签成功后，后两轮直接命中缓存零请求返回；日期变了脚本会自动重置。
+      # key 用「北京时间的日期」而不是 run_id：同一天只落一条缓存，后续轮次命中即用，
+      # post 步骤发现 key 已存在会自动跳过，不会像 run_id 那样每轮堆一条。
+      - name: Cache key (China date)
+        id: cachekey
+        run: echo "date=$(TZ=Asia/Shanghai date +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
       - name: Restore daily state
         uses: actions/cache@v5
         with:
           path: .trae_checkin_state.json
-          key: checkin-state-${{ github.run_id }}
+          key: checkin-state-${{ steps.cachekey.outputs.date }}
           restore-keys: |
             checkin-state-
 
@@ -52,4 +58,8 @@ jobs:
           TRAE_ACCESS_TOKEN: ${{ secrets.TRAE_ACCESS_TOKEN }}
           TRAE_UID: ${{ secrets.TRAE_UID }}
           TRAE_DEVICE_ID: ${{ secrets.TRAE_DEVICE_ID }}
+          # 可选：覆盖设备头。默认按 Windows 客户端填（设备号是在 Windows 注册的），
+          # 留空即用默认值；要改就在 Settings → Variables 里加同名变量。
+          TRAE_DEVICE_TYPE: ${{ vars.TRAE_DEVICE_TYPE }}
+          TRAE_OS_VERSION: ${{ vars.TRAE_OS_VERSION }}
         run: python checkin.py

@@ -9,13 +9,31 @@ on:
     - cron: "29 12 * * *"  # 北京时间 20:29（备份）
   workflow_dispatch:
 
+# 三个 cron 可能被 GitHub 同时触发；排队串行，避免并发重复领取 / 重复派猫猫
+concurrency:
+  group: workbuddy-trae-checkin
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
   checkin:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # 当日状态文件不入库，用 cache 在三轮 cron 之间传递：
+      # 早班签成功后，后两轮直接命中缓存零请求返回；日期变了脚本会自动重置。
+      - name: Restore daily state
+        uses: actions/cache@v4
+        with:
+          path: .trae_checkin_state.json
+          key: checkin-state-${{ github.run_id }}
+          restore-keys: |
+            checkin-state-
 
       - name: Setup Python
         uses: actions/setup-python@v5

@@ -8,7 +8,8 @@ WorkBuddy 每日签到 + 猫猫旅行  ＋  Trae 每日签到（单文件版，�
       · Trae：直接离线解密 storage.json 里的凭据与设备号，签到领积分。
       两者都不需要提前打开或登录客户端。
       `python checkin.py --refresh` 可只刷新 WorkBuddy token 不执行签到。
-      `python checkin.py --status` 只读查 Trae 今日状态；`--force` 忽略当日状态文件。
+      `python checkin.py --status` 全链路只读查询（WorkBuddy + 猫猫 + Trae），
+      不领取、不派出、不签到；`--force` 让 Trae 忽略当日状态文件重新查。
 云端：GitHub Actions 只认环境变量 Secrets，不读取本机登录态、不启动客户端。
 
 设计要点：
@@ -1327,11 +1328,23 @@ def refresh(acc: dict) -> bool:
 
 
 def ensure_token(acc: dict) -> bool:
+    """确保手上有一个可用的 accessToken。
+
+    只有「确定过期」才续期。解析不出过期时间（不透明 token、字段缺失）时不能
+    当成过期处理：续期是无 refreshToken 就必失败的路径，会把本来还能用的 token
+    误判成「凭证失效」。这种情况直接放行，让请求结果说话——run_one 收到 401
+    时会带着 refreshToken 再续一次。
+    """
+    if not str(acc.get("accessToken") or "").strip():
+        log("  · 没有 accessToken，先尝试续期…")
+        return refresh(acc)
     exp = jwt_exp(acc.get("accessToken") or "")
-    if exp and exp - int(time.time()) > 300:
+    if not exp:
+        log("  · accessToken 不含过期时间，直接使用（失效时由 401 触发续期）")
         return True
-    if exp:
-        log("  · accessToken 已过期或即将过期，尝试续期…")
+    if exp - int(time.time()) > 300:
+        return True
+    log("  · accessToken 已过期或即将过期，尝试续期…")
     return refresh(acc)
 
 

@@ -104,7 +104,7 @@ Trae 凭证读取优先级：
 
 也就是说，`config.json` 里的 `trae` 只是 token 补位：本机 token 过期时，`apply_cache()` 会用缓存里更新的那对 token 覆盖过去，设备密钥仍然来自 `storage.json`。
 
-本地可用 `refreshToken` 自动续期；云端只填 `accessToken`，过期后需手动更新 Secret。`deviceId` 省略时用本机真实设备号，**不会**再哈希生成假号。
+本地可用 `refreshToken` 自动续期；云端只填 `accessToken`，过期后需手动更新 Secret。设备号在本地会自动从 `storage.json` 读取，云端没有本地文件、必须显式设置 `TRAE_DEVICE_ID`，两种情况下都**不会**再哈希生成假号。
 
 ## 部署到 GitHub Actions
 
@@ -125,10 +125,20 @@ Trae 凭证读取优先级：
 
 | Secret 名称 | 必填 | 说明 |
 | --- | --- | --- |
-| `TRAE_ACCESS_TOKEN` | 是 | 签到用；过期后手动更新这个 Secret |
-| `TRAE_UID` / `TRAE_DEVICE_ID` | 否 | 用户 ID / 客户端真实设备号 |
+| `TRAE_ACCESS_TOKEN` | **是** | 签到用；过期后手动更新这个 Secret |
+| `TRAE_DEVICE_ID` | **是** | 客户端真实设备号（16 位数字）。服务端按它判定「这台设备今天签过没」，缺失则直接失败，一个请求都不发 |
+| `TRAE_UID` | 否 | 用户 ID；不填会从 `TRAE_ACCESS_TOKEN` 的 JWT 里解析 |
 
-未填 `TRAE_ACCESS_TOKEN` 时，Actions 会直接运行失败，不再跳过 Trae。
+`TRAE_DEVICE_ID` 必须是客户端注册过的真号：自造 16 位数字会被服务端拒成 `9074 当前参与用户太多`，那个报错看起来像限流，实际是设备号不对——所以脚本宁可不发请求，也不再哈希编造一个。
+
+取设备号的两个办法：
+
+1. 本机跑一次 `python checkin.py`，日志里 `· 账号 xxx  设备号 2830618473282580` 那行就是；
+2. 直接看 `%APPDATA%\Trae CN\User\globalStorage\storage.json` 里 `iCubeAuthInfo://icube-dc:<数字>` 这个键名中的数字。
+
+设备号与机器绑定，换电脑登录 Trae 后会变，届时 Secret 也要跟着更新。
+
+未填 `TRAE_ACCESS_TOKEN` 或 `TRAE_DEVICE_ID` 时，Actions 会直接运行失败，不再跳过 Trae。
 
 3. 推送代码（**不要** push `config.json`）：
 

@@ -62,4 +62,6 @@ jobs:
           # 留空即用默认值；要改就在 Settings → Variables 里加同名变量。
           TRAE_DEVICE_TYPE: ${{ vars.TRAE_DEVICE_TYPE }}
           TRAE_OS_VERSION: ${{ vars.TRAE_OS_VERSION }}
+          # 可选：临期提醒阈值（天）。留空即默认 3，脚本对空串和非法值都会回落到 3。
+          TOKEN_WARN_DAYS: ${{ vars.TOKEN_WARN_DAYS }}
         run: python checkin.py

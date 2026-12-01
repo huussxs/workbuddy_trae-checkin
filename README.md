@@ -120,6 +120,31 @@ Actions 页面选中 **WorkBuddy + Trae Daily Checkin** → **Run workflow**。�
 - **`actions/cache` 传递当日状态**：key 用北京时间的日期，同一天只落一条缓存，后两轮命中后直接零请求返回（状态文件不入库，日期变了脚本自动重置）；
 - **`timeout-minutes: 10`**：留足重试余量，避免网络抖动时被过短超时砍掉。
 
+### Token 寿命与临期提醒
+
+云端两个产品的 token 都是 Secrets 里的**静态快照**，没有任何自动续期路径，区别只是失效后的表现：
+
+| 产品 | 为什么不能自动续 | 过期后的日志 |
+| --- | --- | --- |
+| WorkBuddy | `config.json` 里只有 `access_token`，没有 `refresh_token`；刷新链在客户端加密存储里，runner 上没有客户端也没有解密密钥 | `认证被拒（HTTP 401）` |
+| Trae | 有 `refreshToken`，但它是轮换链：在 runner 上续期一旦缓存写失败就把链断死 | `凭证失效` + `没有 refreshToken，无法自动续期` |
+
+所以脚本每次运行都会解析 token 的 `exp`，日志里先打一行 `token 剩余 N 天`。剩余不足 **3 天**时在 Actions 里亮黄条（`::warning::`，不影响运行结果），已过期亮红条（`::error::`）。阈值可用 `TOKEN_WARN_DAYS` 调整：
+
+```yaml
+env:
+  TOKEN_WARN_DAYS: 7
+```
+
+更新方式：
+
+| Secret | 取值 |
+| --- | --- |
+| `WORKBUDDY_ACCESS_TOKEN` | 本地 `python checkin.py --refresh`（会解密登录态并写回 `config.json`），复制 `config.json` 的 `access_token` |
+| `TRAE_ACCESS_TOKEN` | 打开 Trae 客户端（保持登录），从 `storage.json` 取，或本机跑一次看日志 |
+
+不透明 token（解析不出 `exp`）会跳过检查，只提示一句「无 exp 字段」，不会误报过期。
+
 ## 工作原理
 
 ### WorkBuddy：加密信封与后台解密
@@ -184,6 +209,7 @@ WorkBuddy 侧靠服务端状态判定（已签就不再领）。Trae 侧额外�
 | `TRAE_COOLDOWN_MIN` | 限流冷却分钟数，默认 `30` |
 | `TRAE_DEVICE_TYPE` / `TRAE_OS_VERSION` | 覆盖设备头 |
 | `TRAE_DEVICE_NAME` / `_MODEL` / `_BRAND` | 覆盖续期时上报的设备信息 |
+| `TOKEN_WARN_DAYS` | token 临期提醒阈值（天），默认 `3` |
 
 ## 排错
 
@@ -197,6 +223,9 @@ WorkBuddy 侧靠服务端状态判定（已签就不再领）。Trae 侧额外�
 | `[鉴权失败] HTTP 401` | `accessToken` 过期且没有 `refreshToken` 可续 | 更新 `TRAE_ACCESS_TOKEN` Secret |
 | `[凭证无效] 两个变量可能填反了` | `accessToken` 与 `refreshToken` 填反或填了同一个值 | 按提示纠正，别把 JWT 填进 `refreshToken` |
 | WorkBuddy `认证被拒（HTTP 401）` | WorkBuddy Token 过期（约 28 天） | 本地跑 `--refresh`，再更新 Secret |
+| `::warning:: … 将于 … 过期（还剩 N 天）` | 临期提醒，本轮仍然正常跑 | 到期前更新对应 Secret，见「Token 寿命与临期提醒」 |
+| `::error:: … 已过期` | 已经过期，本轮必然鉴权失败 | 同上，换完 token 手动重跑一次 |
+| `token 无 exp 字段` | 不透明 token，无法预判寿命 | 无需处理，服务端会兜底校验 |
 | `未找到 WorkBuddy 客户端安装位置` | 客户端装在非常规路径 | 设 `WORKBUDDY_EXE` |
 | 定时任务突然不跑了 | 仓库连续 60 天无提交，GitHub 会自动禁用 schedule | 手动点一次 Run workflow 恢复 |
 

@@ -1222,6 +1222,54 @@ def jwt_uid(token: str) -> str:
         return ""
 
 
+def annotate(level: str, msg: str) -> None:
+    """GitHub Actions 注解（不进时间戳前缀，否则不会被解析成注解）。
+
+    本地运行时原样打印，不影响阅读。
+    """
+    print(f"::{level}::{msg}", flush=True)
+
+
+def warn_days() -> int:
+    """临期提醒阈值（天）。空串或非法值一律回落到 3，避免 int("") 直接崩。"""
+    raw = (os.getenv("TOKEN_WARN_DAYS") or "").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 3
+
+
+def warn_token_expiry(label: str, token: str, secret: str, hint: str = "") -> int | None:
+    """检查静态 token 的剩余寿命，临期时在 CI 里亮黄条。
+
+    云端两个产品的 token 都是 Secret 里的静态快照，没有任何自动续期路径，
+    到期那一轮才会以 401 的形式暴露出来。这里提前 N 天提醒，避免「某天突然红了」。
+
+    返回剩余天数（取整，已过期为负数）；解析不出 exp 时返回 None。
+    """
+    exp = jwt_exp(token or "")
+    if not exp:
+        log(f"  · {label}：token 无 exp 字段，无法判断剩余时间（不一定是错，服务端会兜底校验）")
+        return None
+    left = exp - int(time.time())
+    days = left // 86400
+    if left <= 0:
+        msg = f"{label} 的 {secret} 已过期，本轮会以鉴权失败告终，请更新该 Secret"
+        log(f"  [!] {msg}")
+        if is_ci():
+            annotate("error", msg + (f"（{hint}）" if hint else ""))
+        return days
+    if days < warn_days():
+        when = datetime.fromtimestamp(exp).strftime("%Y-%m-%d %H:%M")
+        msg = f"{label} 的 {secret} 将于 {when} 过期（还剩 {days} 天），请及时更新"
+        log(f"  [!] {msg}")
+        if is_ci():
+            annotate("warning", msg + (f"（{hint}）" if hint else ""))
+        return days
+    log(f"  · {label}：token 剩余 {days} 天")
+    return days
+
+
 def _account_uid(acc: dict) -> str:
     """账号 uid：优先用显式字段，缺失时从 accessToken 的 JWT 里取。
 
@@ -1642,6 +1690,8 @@ def run_workbuddy(argv: list[str] | None = None) -> int:
     if not creds:
         return 1
     headers = _build_headers(creds)
+    warn_token_expiry("WorkBuddy", str(creds.get("access_token") or ""), "WORKBUDDY_ACCESS_TOKEN",
+                      "本地执行 python checkin.py --refresh 后再复制到 Secret")
 
     log("步骤 2/3: 签到领积分" + ("（只读查询，不领取）..." if status_only else "..."))
     checkin_ok, checkin = run_checkin(headers, status_only=status_only)
@@ -1699,6 +1749,9 @@ def run_trae(argv=None) -> int:
         log(f"[x] 凭证无效：{problem}")
         log("    → 重新登录 Trae 客户端后重跑，或改正对应的 Secret 后再试")
         return 1
+
+    warn_token_expiry("Trae", str(acc.get("accessToken") or ""), "TRAE_ACCESS_TOKEN",
+                      "重新登录 Trae 客户端，从 storage.json 取新值")
 
     state = load_state()
     try:

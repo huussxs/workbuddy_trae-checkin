@@ -1230,13 +1230,16 @@ def annotate(level: str, msg: str) -> None:
     print(f"::{level}::{msg}", flush=True)
 
 
+DEFAULT_WARN_DAYS = 7
+
+
 def warn_days() -> int:
-    """临期提醒阈值（天）。空串或非法值一律回落到 3，避免 int("") 直接崩。"""
+    """临期提醒阈值（天）。空串或非法值一律回落到 DEFAULT_WARN_DAYS，避免 int("") 直接崩。"""
     raw = (os.getenv("TOKEN_WARN_DAYS") or "").strip()
     try:
         return max(1, int(raw))
     except ValueError:
-        return 3
+        return DEFAULT_WARN_DAYS
 
 
 def warn_token_expiry(label: str, token: str, secret: str, hint: str = "") -> int | None:

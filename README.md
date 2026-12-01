@@ -129,11 +129,11 @@ Actions 页面选中 **WorkBuddy + Trae Daily Checkin** → **Run workflow**。�
 | WorkBuddy | `config.json` 里只有 `access_token`，没有 `refresh_token`；刷新链在客户端加密存储里，runner 上没有客户端也没有解密密钥 | `认证被拒（HTTP 401）` |
 | Trae | 有 `refreshToken`，但它是轮换链：在 runner 上续期一旦缓存写失败就把链断死 | `凭证失效` + `没有 refreshToken，无法自动续期` |
 
-所以脚本每次运行都会解析 token 的 `exp`，日志里先打一行 `token 剩余 N 天`。剩余不足 **3 天**时在 Actions 里亮黄条（`::warning::`，不影响运行结果），已过期亮红条（`::error::`）。阈值可用 `TOKEN_WARN_DAYS` 调整：
+所以脚本每次运行都会解析 token 的 `exp`，日志里先打一行 `token 剩余 N 天`。剩余不足 **7 天**时在 Actions 里亮黄条（`::warning::`，不影响运行结果），已过期亮红条（`::error::`）。阈值可用 `TOKEN_WARN_DAYS` 调整：
 
 ```yaml
 env:
-  TOKEN_WARN_DAYS: 7
+  TOKEN_WARN_DAYS: 14
 ```
 
 更新方式：
@@ -209,7 +209,7 @@ WorkBuddy 侧靠服务端状态判定（已签就不再领）。Trae 侧额外�
 | `TRAE_COOLDOWN_MIN` | 限流冷却分钟数，默认 `30` |
 | `TRAE_DEVICE_TYPE` / `TRAE_OS_VERSION` | 覆盖设备头 |
 | `TRAE_DEVICE_NAME` / `_MODEL` / `_BRAND` | 覆盖续期时上报的设备信息 |
-| `TOKEN_WARN_DAYS` | token 临期提醒阈值（天），默认 `3` |
+| `TOKEN_WARN_DAYS` | token 临期提醒阈值（天），默认 `7` |
 
 ## 排错
 

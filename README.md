@@ -210,7 +210,21 @@ WorkBuddy 侧靠服务端状态判定（已签就不再领）。Trae 侧额外�
 | `TRAE_COOLDOWN_MIN` | 限流冷却分钟数，默认 `30` |
 | `TRAE_DEVICE_TYPE` / `TRAE_OS_VERSION` | 覆盖设备头 |
 | `TRAE_DEVICE_NAME` / `_MODEL` / `_BRAND` | 覆盖续期时上报的设备信息 |
+| `TRAE_USE_PROXY` | 设为 `1` 时 Trae 请求跟随系统代理；默认直连 |
 | `TOKEN_WARN_DAYS` | token 临期提醒阈值（天），默认 `7` |
+
+### 关于代理
+
+两个产品走的是不同的网络出口，这是历史行为，不是疏漏：
+
+| | WorkBuddy | Trae |
+| --- | --- | --- |
+| 底层 | `urllib.request.urlopen()` | 自建 opener + `ProxyHandler({})` |
+| 代理 | 跟随系统代理（环境变量 / Windows 注册表） | **默认直连**，忽略一切代理 |
+
+默认让 Trae 直连，是因为多数网络下它的接口可直连，多一层代理只是多一个可能出错的环节。如果你的网络**必须**经由代理才能访问 Trae（表现为 Trae 那步超时或 `Connection refused`），设 `TRAE_USE_PROXY=1` 即可切到系统代理，日志会打印一行「网络：跟随系统代理」。
+
+GitHub Actions 的 runner 上没有代理变量，两者都是直连，所以这个差异只在本地运行时体现。
 
 ## 排错
 
@@ -228,6 +242,7 @@ WorkBuddy 侧靠服务端状态判定（已签就不再领）。Trae 侧额外�
 | `::error:: … 已过期` | 已经过期，本轮必然鉴权失败 | 同上，换完 token 手动重跑一次 |
 | `token 无 exp 字段` | 不透明 token，无法预判寿命 | 无需处理，服务端会兜底校验 |
 | `未找到 WorkBuddy 客户端安装位置` | 客户端装在非常规路径 | 设 `WORKBUDDY_EXE` |
+| Trae 那步超时 / `Connection refused`，WorkBuddy 正常 | Trae 默认直连，而你的网络必须走代理 | 设 `TRAE_USE_PROXY=1`，见「关于代理」 |
 | 定时任务突然不跑了 | 仓库连续 60 天无提交，GitHub 会自动禁用 schedule | 手动点一次 Run workflow 恢复 |
 
 关于退出码：`0` 表示完成，包含「待补签」「待确认」这类**设计内的降级**——它们由下一轮 cron 自动补上，不算失败。`1` 才代表真的没跑成（凭证错、缺设备号、网络全断）。

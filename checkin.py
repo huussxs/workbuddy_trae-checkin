@@ -224,6 +224,11 @@ def is_ci() -> bool:
     return bool(os.environ.get("GITHUB_ACTIONS") or os.environ.get("CI"))
 
 
+def _env_flag(name: str) -> bool:
+    """读布尔环境变量，1/true/yes/on 视为开启，其余（含空串）为关闭。"""
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _env_int(name: str, default: int, minimum: int | None = None) -> int:
     """读整数环境变量，容忍「变量存在但值为空」与非法值。
 
@@ -1298,13 +1303,25 @@ def _account_uid(acc: dict) -> str:
     return jwt_uid(str(acc.get("accessToken") or "")).strip()
 
 
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def _trae_opener():
+    """Trae 请求的 opener：默认直连，设 TRAE_USE_PROXY=1 则跟随系统代理。
+
+    默认绕过代理是历史行为（Trae 接口多数网络下可直连，多一层代理只是多一个
+    可能出错的环节）。WorkBuddy 侧走系统代理，两边策略不同，详见 README。
+    """
+    if not _env_flag("TRAE_USE_PROXY"):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # 只取 http/https 两项：getproxies() 会把任何 *_PROXY 结尾的变量都当成代理，
+    # 包括 TRAE_USE_PROXY 自己（会变成 scheme "trae_use"），这里过滤掉。
+    proxied = {scheme: value for scheme, value in urllib.request.getproxies().items()
+               if scheme in ("http", "https")}
+    return urllib.request.build_opener(urllib.request.ProxyHandler(proxied))
 
 
 def post_json(url: str, headers: dict, body: str = REQ_BODY, timeout: int = TIMEOUT):
     req = urllib.request.Request(url, data=body.encode("utf-8"), headers=headers, method="POST")
     try:
-        with _OPENER.open(req, timeout=timeout) as resp:
+        with _trae_opener().open(req, timeout=timeout) as resp:
             return resp.status, resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", "replace")
@@ -1762,6 +1779,8 @@ def run_trae(argv=None) -> int:
         log("[x] 未找到任何可用凭证。请先在 Trae 客户端登录一次，或设置 TRAE_REFRESH_TOKEN。")
         return 1
     log(f"  凭证来源：{source}")
+    if _env_flag("TRAE_USE_PROXY"):
+        log("  网络：跟随系统代理（TRAE_USE_PROXY=1）")
 
     problem = credential_problem(acc)
     if problem:
@@ -1804,7 +1823,7 @@ USAGE = """用法: python checkin.py [选项]
 
 环境变量：WORKBUDDY_ACCESS_TOKEN / WORKBUDDY_UID / WORKBUDDY_DOMAIN /
          TRAE_ACCESS_TOKEN / TRAE_REFRESH_TOKEN / TRAE_UID / TRAE_DEVICE_ID /
-         TRAE_STORAGE_PATH / TRAE_COOLDOWN_MIN / TOKEN_WARN_DAYS
+         TRAE_STORAGE_PATH / TRAE_COOLDOWN_MIN / TOKEN_WARN_DAYS / TRAE_USE_PROXY
 """
 
 

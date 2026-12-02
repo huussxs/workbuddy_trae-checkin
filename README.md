@@ -39,11 +39,12 @@ WorkBuddy 首次运行可能等 10~80 秒，因为要用客户端自带的运行
 | `python checkin.py` | 完整跑一遍：WorkBuddy 签到 + 猫猫旅行，然后 Trae 签到 |
 | `python checkin.py --status` | **全链路只读**：三个模块都只查状态，不领取、不派出、不签到 |
 | `python checkin.py --refresh` | 只刷新 WorkBuddy Token 并写回 `config.json`，不签到 |
+| `python checkin.py --print-token` | 刷新后把 Token 原样打印在分隔线之间，方便直接粘进 GitHub Secret（仅本机，云端会拒绝） |
 | `python checkin.py --no-depart` | WorkBuddy 只签到，本次不派猫猫（等同 `WORKBUDDY_NO_DEPART=1`） |
 | `python checkin.py --force` | Trae 忽略当日状态文件，强制重新查一次 |
 | `python checkin.py -h` | 打印帮助，不触发任何请求 |
 
-`--status` 是真正的只读：实测请求序列从正常模式的 9 个降到 3 个，且不写任何文件。
+`--status` 是真正的只读：实测请求序列从正常模式的 9 个降到 3 个，不发起任何领取、派出、签到请求，也不写当日状态文件。唯一的例外是本机 Token 已过期——这时会先在本地续期（写回 `config.json`），否则查状态必然 401，没法回答「今天签了没」。
 
 ## 部署到 GitHub Actions
 
@@ -59,7 +60,7 @@ Settings → Secrets and variables → Actions → **New repository secret**。
 
 | Secret 名称 | 必填 | 说明 |
 | --- | --- | --- |
-| `WORKBUDDY_ACCESS_TOKEN` | **是** | 明文 JWT。本地跑一次 `python checkin.py --refresh`，从 `config.json` 的 `access_token` 取 |
+| `WORKBUDDY_ACCESS_TOKEN` | **是** | 明文 JWT。本地跑 `python checkin.py --print-token`，复制分隔线之间那串 |
 | `WORKBUDDY_UID` | 建议 | 本地 auth 文件里的 `account.uid`，作为 `X-User-Id` 请求头 |
 | `WORKBUDDY_DOMAIN` | 建议 | 填 `www.workbuddy.cn`。不填则用默认值 `www.codebuddy.cn` |
 | `WORKBUDDY_ACCOUNT_NAME` | 否 | 昵称，只出现在日志里 |
@@ -78,7 +79,7 @@ Settings → Secrets and variables → Actions → **New repository secret**。
 1. 本机跑一次 `python checkin.py`，日志里 `· 账号 xxx  设备号 2830618473282580` 那行就是；
 2. 打开 `%APPDATA%\Trae CN\User\globalStorage\storage.json`，找形如 `iCubeAuthInfo://icube-dc:<数字>` 的键名，冒号后面那串数字就是。
 
-它必须是客户端注册过的真号。自己编一个 16 位数字会被服务端拒成 `9074 当前参与用户太多`——那个报错看起来像限流，其实是设备号不被认可，所以脚本宁可不发请求也不编造。
+它必须是客户端注册过的真号。服务端按设备维度记录「这台设备今天签过没」，拿一个陌生号码去请求没有意义，所以脚本读不到时会直接停下并说明怎么补，不会编一个数字凑数。
 
 设备号与机器绑定，换电脑登录 Trae 后会变，届时 Secret 要跟着更新。
 
@@ -140,7 +141,7 @@ env:
 
 | Secret | 取值 |
 | --- | --- |
-| `WORKBUDDY_ACCESS_TOKEN` | 本地 `python checkin.py --refresh`（会解密登录态并写回 `config.json`），复制 `config.json` 的 `access_token` |
+| `WORKBUDDY_ACCESS_TOKEN` | 本地 `python checkin.py --print-token`，复制分隔线之间的那串（写 `config.json` 也行） |
 | `TRAE_ACCESS_TOKEN` | 打开 Trae 客户端（保持登录），从 `storage.json` 取，或本机跑一次看日志 |
 
 不透明 token（解析不出 `exp`）会跳过检查，只提示一句「无 exp 字段」，不会误报过期。
@@ -216,7 +217,7 @@ WorkBuddy 侧靠服务端状态判定（已签就不再领）。Trae 侧额外�
 | 日志里的现象 | 含义 | 怎么处理 |
 | --- | --- | --- |
 | `[缺少设备号]` | 没读到真实设备号，脚本主动不发请求 | 按上文取 `TRAE_DEVICE_ID` 填进 Secret |
-| `[待补签] code=9074` | 设备号未被服务端认可，**多数不是真的限流** | 核对设备号是否本机的；仍不行就检查 `TRAE_DEVICE_TYPE` / `TRAE_OS_VERSION` 是否与注册设备一致 |
+| `[待补签] code=9074` | 服务端繁忙/限流。文案有两种：「操作太过频繁啦，请稍后尝试」和「当前参与用户太多，请稍后再试」，窗口过了就能领 | 不用改配置，脚本已记冷却，下一轮 cron 自动补签。早期社区实验曾把 9074 归因于设备号不被认可，但上游调研与多个实现都实测为限流，我们只有一次观察，不足以证明因果关系，因此按限流处理 |
 | `20405` | 续期缺设备证明 | 续期只能在装着客户端的机器上做 |
 | `20101` | `refreshToken` 失效或被轮换掉了 | 重新登录 Trae 客户端 |
 | `10101` / `20403` | token 与设备不匹配 | 同上，多半是在别的设备上签发的 token |
@@ -275,8 +276,9 @@ WorkBuddy 侧靠服务端状态判定（已签就不再领）。Trae 侧额外�
 
 ## 参考
 
-- FXmonkey/workbuddy_auto_checkin —— 猫猫旅行接口与状态机、客户端自解密方案
+- FXmonkey/workbuddy_auto_checkin —— 猫猫旅行接口与状态机、客户端自解密方案；「token 有效期约 28 天（`expiresIn` 2419200）、云端无法现取、必须本机导出」的结论也来自这里
 - L0NE-6/WorkBuddy-Daily —— 多功能签到与定时任务经验
-- L0NE-6/Trae-AutoCheckin —— Trae 签到接口、storage.json 解密与设备证明；`20405 / 20101 / 10101 / 20403` 错误码的归纳（本脚本的中文提示来自这里）
-- wallechfox/Trae-Checkin —— 9074 的对照实验：同账号、同一时刻只改 `x-device-id`，自造号返回 9074、客户端真实号通过。结论是「9074 多数不是限流，而是设备号未被服务端认下」
+- L0NE-6/Trae-AutoCheckin —— Trae 签到接口、storage.json 解密与设备证明；`20405 / 20101 / 10101 / 20403` 错误码的归纳（本脚本的中文提示来自这里）。它把 9074 归类为**服务端时间窗口限流**，并靠冷却与下一轮补签绕开
+- baokun-l/trae-work-checkin —— 9074 的根因调研：两种文案（「操作太过频繁」「当前参与用户太多」）本质都是服务端繁忙，窗口过后即可领取。本脚本的「记冷却 → 下一轮补签」策略与它一致
+- wallechfox/Trae-Checkin —— 早期对照组实验：同账号同时刻只改 `x-device-id`，自造号返回 9074、真实号通过。这是「9074 与设备号有关」说法的来源，但与上游调研结论不一致，本 README 采用后者
 - NextAgentX/qoder-trae-workbuddy-switch —— Trae 设备头与签到预检实践

@@ -224,6 +224,20 @@ def is_ci() -> bool:
     return bool(os.environ.get("GITHUB_ACTIONS") or os.environ.get("CI"))
 
 
+def _env_int(name: str, default: int, minimum: int | None = None) -> int:
+    """读整数环境变量，容忍「变量存在但值为空」与非法值。
+
+    工作流里 `VAR: ${{ vars.X }}` 在变量未定义时会展开成空串，此时
+    `os.getenv(name, default)` 返回的是 ""，直接 int() 会抛 ValueError。
+    """
+    raw = (os.environ.get(name) or "").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, value) if minimum is not None else value
+
+
 # ---------------------------------------------------------------- 本地 token 解密
 
 def find_auth_file():
@@ -1235,11 +1249,7 @@ DEFAULT_WARN_DAYS = 7
 
 def warn_days() -> int:
     """临期提醒阈值（天）。空串或非法值一律回落到 DEFAULT_WARN_DAYS，避免 int("") 直接崩。"""
-    raw = (os.getenv("TOKEN_WARN_DAYS") or "").strip()
-    try:
-        return max(1, int(raw))
-    except ValueError:
-        return DEFAULT_WARN_DAYS
+    return _env_int("TOKEN_WARN_DAYS", DEFAULT_WARN_DAYS, minimum=1)
 
 
 def warn_token_expiry(label: str, token: str, secret: str, hint: str = "") -> int | None:
@@ -1250,6 +1260,9 @@ def warn_token_expiry(label: str, token: str, secret: str, hint: str = "") -> in
 
     返回剩余天数（取整，已过期为负数）；解析不出 exp 时返回 None。
     """
+    if not str(token or "").strip():
+        log(f"  · {label}：没有 accessToken（配置的是 refreshToken），寿命由续期时决定")
+        return None
     exp = jwt_exp(token or "")
     if not exp:
         log(f"  · {label}：token 无 exp 字段，无法判断剩余时间（不一定是错，服务端会兜底校验）")
@@ -1467,9 +1480,9 @@ def claim_once(acc: dict):
 def device_id_for(acc: dict, local: dict | None) -> str:
     """只返回真实设备号，读不到就返回空串。
 
-    服务端按 x-device-id 判定「这台设备今天签过没」，只认客户端注册过的号；
-    自己用哈希编一个 16 位数字会被直接拒成 9074（开源项目的对照实验已验证）。
-    这里宁可不发请求，也不编造一个必然失败的号码。
+    服务端按 x-device-id 记录「这台设备今天签过没」，所以必须是客户端注册过的号；
+    编一个数字没有任何好处，只会让服务端把它当成一台陌生设备。读不到时宁可
+    报错让人去配，也不发一个来源不明的号码。
     """
     for value in (acc.get("deviceId"), local.get("deviceId") if local else "",
                   os.getenv("TRAE_DEVICE_ID", "")):
@@ -1513,7 +1526,7 @@ def run_one(acc: dict, local: dict | None, state: dict, force: bool = False,
     did = device_id_for(acc, local)
     if not did:
         result.update(status="缺少设备号",
-                      detail="未读到客户端真实设备号；自造号码会被服务端按 9074 拒绝。"
+                      detail="未读到客户端真实设备号。服务端按设备维度记录签到，必须用注册过的号："
                              "请在 Trae 客户端登录一次，或设置 TRAE_DEVICE_ID")
         return result
     acc["deviceId"] = did
@@ -1562,7 +1575,7 @@ def run_one(acc: dict, local: dict | None, state: dict, force: bool = False,
         after = status_of(acc)
         if after["ok"] is not True:
             result.update(status="待确认", detail=f"claim 返回成功但回查未确认（{after['raw']}），下轮重试")
-            set_cooldown(key, state, int(os.getenv("TRAE_COOLDOWN_MIN", "30")))
+            set_cooldown(key, state, _env_int("TRAE_COOLDOWN_MIN", 30, minimum=1))
             return result
         result.update(status="签到成功",
                       detail=f"本次 +{points if points is not None else info.get('credits', '?')} 积分，"
@@ -1570,9 +1583,9 @@ def run_one(acc: dict, local: dict | None, state: dict, force: bool = False,
     elif code in ALREADY_CODES:
         result.update(status="已签到", detail=f"今日已签到（服务端 code={code}）")
     elif code == RATE_CODE or http in RATE_HTTP:
-        minutes = int(os.getenv("TRAE_COOLDOWN_MIN", "30"))
+        minutes = _env_int("TRAE_COOLDOWN_MIN", 30, minimum=1)
         set_cooldown(key, state, minutes)
-        reason = "9074（多为设备号未被服务端认可）" if code == RATE_CODE else f"HTTP {http}"
+        reason = ("9074（服务端繁忙/限流，窗口过了就能领）" if code == RATE_CODE else f"HTTP {http}")
         result.update(status="待补签", detail=f"{reason}，已冷却 {minutes} 分钟，下一轮自动补签")
     else:
         result.update(status="失败", detail=f"code={code}: {message}（HTTP {http}）")
@@ -1629,8 +1642,11 @@ def config_account():
                     rec.setdefault("uid", key)
                     rec["name"] = rec.get("name") or data.get("trae_name") or "config 账号"
         if rec is None and data.get("refresh_token"):
-            rec = {"accessToken": data.get("access_token") or "", "refreshToken": data["refresh_token"],
-                   "uid": data.get("uid") or "", "name": data.get("name") or "config 账号",
+            # 旧版顶层写法。这里只认 trae_access_token，绝不能回落到 access_token：
+            # 那是 WorkBuddy 的凭据，配到 Trae 的 Authorization 头上等于把 A 家 token
+            # 发给 B 家服务端。没有 Trae accessToken 就留空，由 refresh 现换。
+            rec = {"accessToken": data.get("trae_access_token") or "", "refreshToken": data["refresh_token"],
+                   "uid": data.get("trae_uid") or "", "name": data.get("trae_name") or "config 账号",
                    "deviceId": data.get("device_id") or ""}
         if rec is None:
             return None
@@ -1781,13 +1797,14 @@ USAGE = """用法: python checkin.py [选项]
 不带参数     WorkBuddy 签到 + 猫猫旅行，然后 Trae 签到（两条线互不影响）
 --status     只读查询：WorkBuddy 状态 + 猫猫状态 + Trae 状态，不领取、不派出、不签到
 --refresh    只刷新 WorkBuddy token 并写回 config.json，不执行签到
+--print-token 刷新后把 token 原样打印在分隔线之间，方便粘进 GitHub Secret（仅本机）
 --no-depart  WorkBuddy 只签到，本次不派猫猫（等同环境变量 WORKBUDDY_NO_DEPART=1）
 --force      Trae 忽略当日状态文件，强制重新查一次状态
 -h, --help   显示本帮助
 
 环境变量：WORKBUDDY_ACCESS_TOKEN / WORKBUDDY_UID / WORKBUDDY_DOMAIN /
          TRAE_ACCESS_TOKEN / TRAE_REFRESH_TOKEN / TRAE_UID / TRAE_DEVICE_ID /
-         TRAE_STORAGE_PATH / TRAE_COOLDOWN_MIN
+         TRAE_STORAGE_PATH / TRAE_COOLDOWN_MIN / TOKEN_WARN_DAYS
 """
 
 
@@ -1796,6 +1813,19 @@ def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if "-h" in argv or "--help" in argv:
         print(USAGE, end="")
+        return 0
+
+    if "--print-token" in argv:
+        # 本机专用：解密 → 刷新 → 原样打印，方便直接粘进 GitHub Secret
+        if is_ci():
+            log("[x] 云端环境不打印 token：请直接在 Settings 里更新 Secret，不要从日志里抄")
+            return 1
+        token = refresh_token_from_local()
+        if not token:
+            return 1
+        print("----- 以下为 token -----")
+        print(token)
+        print("----- 以上为 token -----")
         return 0
 
     status_only = "--status" in argv

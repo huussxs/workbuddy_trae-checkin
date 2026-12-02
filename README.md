@@ -39,7 +39,9 @@ WorkBuddy 首次运行可能等 10~80 秒，因为要用客户端自带的运行
 | `python checkin.py` | 完整跑一遍：WorkBuddy 签到 + 猫猫旅行，然后 Trae 签到 |
 | `python checkin.py --status` | **全链路只读**：三个模块都只查状态，不领取、不派出、不签到 |
 | `python checkin.py --refresh` | 只刷新 WorkBuddy Token 并写回 `config.json`，不签到 |
-| `python checkin.py --print-token` | 刷新后把 Token 原样打印在分隔线之间，方便直接粘进 GitHub Secret（仅本机，云端会拒绝） |
+| `python checkin.py --print-token` | 刷新后把 WorkBuddy Token 原样打印在分隔线之间，方便直接粘进 GitHub Secret（仅本机，云端会拒绝） |
+| `python checkin.py --print-token trae` | 打印本机 Trae 的 `accessToken`（只读，不续期、不写文件） |
+| `python checkin.py --print-token trae --refresh` | 先强制续期再打印；会轮换 `refreshToken`，见下文说明 |
 | `python checkin.py --no-depart` | WorkBuddy 只签到，本次不派猫猫（等同 `WORKBUDDY_NO_DEPART=1`） |
 | `python checkin.py --force` | Trae 忽略当日状态文件，强制重新查一次 |
 | `python checkin.py -h` | 打印帮助，不触发任何请求 |
@@ -142,9 +144,21 @@ env:
 | Secret | 取值 |
 | --- | --- |
 | `WORKBUDDY_ACCESS_TOKEN` | 本地 `python checkin.py --print-token`，复制分隔线之间的那串（写 `config.json` 也行） |
-| `TRAE_ACCESS_TOKEN` | 打开 Trae 客户端（保持登录），从 `storage.json` 取，或本机跑一次看日志 |
+| `TRAE_ACCESS_TOKEN` | 本地 `python checkin.py --print-token trae`，复制分隔线之间的那串 |
 
 不透明 token（解析不出 `exp`）会跳过检查，只提示一句「无 exp 字段」，不会误报过期。
+
+### Trae Token 的续期归属
+
+Trae 的 `accessToken` 只有 **14 天**寿命，比 WorkBuddy 的 28 天短一半。换它的方式有两种，但**别混着用**——`refreshToken` 是轮换链，谁刷新谁拿走下一环：
+
+| 方式 | 操作 | 代价 |
+| --- | --- | --- |
+| 客户端负责（推荐） | 正常用 Trae，客户端会在临期时自动换新并写回 `storage.json`；之后跑 `--print-token trae` 取值 | 需要等它临近到期才换，急不来 |
+| 脚本负责 | `--print-token trae --refresh` 无窗口续期（ECDSA 设备证明） | 新 `refreshToken` 只写进 `config.json`，客户端那份作废，下次它要续期时得重新登录 |
+
+选客户端负责的话，`--print-token trae` 只读不写，随便跑多少次都不会影响登录态。若日志提示「天数偏少」而你又急着换，再用 `--refresh` 强制续期，之后客户端若要求重新登录属于预期。
+
 
 ## 工作原理
 
@@ -250,7 +264,7 @@ GitHub Actions 的 runner 上没有代理变量，两者都是直连，所以这
 ## 安全提醒
 
 - `config.json`、`.trae_checkin_state.json` 已在 `.gitignore` 里，**永远不要提交**。Token 只放本机和 GitHub Secrets。
-- `access_token` / `refreshToken` 等同于完整登录态，不要发到群聊、论坛或博客。
+- `access_token` / `refreshToken` 等同于完整登录态，不要发到群聊、论坛或博客。`--print-token` 会把明文打在终端里，用完记得清屏，也别把整段终端输出粘进 issue。
 - Trae 的 `refreshToken` 是轮换链：不要在多处同时签到，否则会互相把对方的 token 顶掉。
 - 两个模块都是非官方工具，仅用于个人自有账号。接口和加密格式可能随客户端版本变化，升级客户端后如报解密失败，先更新脚本。
 - 请控制在每天一次，不要用于批量刷取。

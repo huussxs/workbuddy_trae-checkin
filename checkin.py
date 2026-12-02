@@ -1811,12 +1811,62 @@ def run_trae(argv=None) -> int:
     return 0 if ok else 1
 
 
+def print_trae_token(do_refresh: bool = False) -> int:
+    """打印本机 Trae accessToken，方便直接粘进 GitHub Secret。
+
+    默认只读：只解密 storage.json 取值，不续期、不写文件、不动 refreshToken 链。
+    加 do_refresh 才尝试续期——那会轮换 refreshToken，客户端里那份随之作废，
+    所以不做默认行为。
+    """
+    acc = local_account() or config_account()
+    if not acc:
+        log("[x] 未读到 Trae 登录态：请先在 Trae 客户端登录一次")
+        return 1
+    token = str(acc.get("accessToken") or "").strip()
+    source = acc.get("_source") or "config.json"
+
+    if do_refresh:
+        left_days = (jwt_exp(token) - time.time()) / 86400 if token else -1
+        if not token or left_days < DEFAULT_WARN_DAYS:
+            log(f"  · 尝试续期（当前剩余约 {left_days:.1f} 天）…")
+            if not refresh(acc):
+                log("  · 续期失败，下面打印的仍是原 token")
+            token = str(acc.get("accessToken") or "").strip()
+
+    if not token:
+        log("[x] 本机只有 refreshToken，没有 accessToken")
+        log("    → 打开 Trae 客户端用一下，它会在 storage.json 里写入新的 accessToken")
+        return 1
+
+    exp = jwt_exp(token)
+    if exp:
+        left = exp - int(time.time())
+        when = datetime.fromtimestamp(exp, BJ_TZ).strftime("%Y-%m-%d %H:%M")
+        if left <= 0:
+            log(f"[!] 这个 token 已于 {when}（北京时间）过期，复制过去也签不上")
+            log("    → 打开 Trae 客户端用一下换取新的，再运行本命令")
+        else:
+            log(f"  · 到期时间 {when}（北京时间），还剩 {left // 86400} 天；来源 {source}")
+            if left // 86400 < DEFAULT_WARN_DAYS:
+                log("    → 天数偏少。客户端剩余不足时才会自动换新，可等临近到期再取，"
+                    "或加 --refresh 强制续期")
+    else:
+        log(f"  · token 无 exp 字段（来源 {source}）")
+
+    print("----- 以下为 TRAE_ACCESS_TOKEN -----")
+    print(token)
+    print("----- 以上为 TRAE_ACCESS_TOKEN -----")
+    return 0
+
+
 USAGE = """用法: python checkin.py [选项]
 
 不带参数     WorkBuddy 签到 + 猫猫旅行，然后 Trae 签到（两条线互不影响）
 --status     只读查询：WorkBuddy 状态 + 猫猫状态 + Trae 状态，不领取、不派出、不签到
 --refresh    只刷新 WorkBuddy token 并写回 config.json，不执行签到
---print-token 刷新后把 token 原样打印在分隔线之间，方便粘进 GitHub Secret（仅本机）
+--print-token 刷新后把 WorkBuddy token 原样打印在分隔线之间（仅本机）
+--print-token trae
+             打印本机 Trae 的 accessToken，不续期、不写文件；加 --refresh 才强制续期
 --no-depart  WorkBuddy 只签到，本次不派猫猫（等同环境变量 WORKBUDDY_NO_DEPART=1）
 --force      Trae 忽略当日状态文件，强制重新查一次状态
 -h, --help   显示本帮助
@@ -1835,10 +1885,14 @@ def main(argv=None) -> int:
         return 0
 
     if "--print-token" in argv:
-        # 本机专用：解密 → 刷新 → 原样打印，方便直接粘进 GitHub Secret
+        # 本机专用：解密 → 打印，方便直接粘进 GitHub Secret
         if is_ci():
             log("[x] 云端环境不打印 token：请直接在 Settings 里更新 Secret，不要从日志里抄")
             return 1
+        idx = argv.index("--print-token")
+        nxt = argv[idx + 1].lower() if idx + 1 < len(argv) else ""
+        if nxt in ("trae", "trae-token"):
+            return print_trae_token(do_refresh="--refresh" in argv)
         token = refresh_token_from_local()
         if not token:
             return 1

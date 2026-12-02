@@ -1281,7 +1281,7 @@ def warn_token_expiry(label: str, token: str, secret: str, hint: str = "") -> in
             annotate("error", msg + (f"（{hint}）" if hint else ""))
         return days
     if days < warn_days():
-        when = datetime.fromtimestamp(exp).strftime("%Y-%m-%d %H:%M")
+        when = datetime.fromtimestamp(exp, BJ_TZ).strftime("%Y-%m-%d %H:%M")
         msg = f"{label} 的 {secret} 将于 {when} 过期（还剩 {days} 天），请及时更新"
         log(f"  [!] {msg}")
         if is_ci():

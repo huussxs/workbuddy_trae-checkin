@@ -24,6 +24,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          # 不把 GITHUB_TOKEN 写进 .git/config：后续步骤不需要 git 凭据，
+          # 留着只是给潜在的脚本注入多一个可读的凭据。
+          persist-credentials: false
 
       # 当日状态文件不入库，用 cache 在三轮 cron 之间传递：
       # 早班签成功后，后两轮直接命中缓存零请求返回；日期变了脚本会自动重置。
